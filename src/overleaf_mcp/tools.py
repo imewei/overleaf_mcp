@@ -77,8 +77,8 @@ async def _push(repo: Repo, project: ProjectConfig) -> str | None:
     GitPython's ``push()`` stores a rejection on its result instead of
     raising, so an unchecked push reports success while the edit is lost.
 
-    A rejected commit is undone: left in place, it diverges from Overleaf and
-    every later pull and push fails. If Overleaf was unreachable it is kept.
+    A rejected commit is undone, so the edit can be retried on the current text.
+    If Overleaf was unreachable it is kept, and the next pull replays it.
     """
     try:
         result = await _run_blocking(repo.remotes.origin.push)

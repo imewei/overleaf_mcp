@@ -398,6 +398,8 @@ For a deeper walk-through of the refresh/lock/envelope pipeline, see
 - One transparent retry already ran — the underlying error is persistent
   across a short delay (network outage, auth revoked, server 5xx).
 - Call `sync_project` explicitly to see the hard error and diagnose.
+- If it names an `overleaf-mcp-unpushed-*` branch, the project **is** up to date.
+  Your unpushed commits conflicted with it and are kept on that local branch.
 
 ### Latency debugging
 - Set `OVERLEAF_TIMING=1` to get per-tool `acquire_project project=... mode=... elapsed_ms=... stale=...` INFO lines.

@@ -26,7 +26,7 @@ import json
 from pathlib import Path
 
 import pytest
-from git import Repo
+from git import Git, Repo
 
 from overleaf_mcp import config as config_mod
 from overleaf_mcp import git_ops, tools
@@ -382,6 +382,73 @@ def test_unreachable_overleaf_keeps_commit_for_next_push(bare_repo, monkeypatch)
     away.rename(remote)
     assert "Created and pushed" in run("create_file", {"file_path": "b.tex", "content": "B"})
     assert {"a.tex", "b.tex"} <= {b.path for b in bare.head.commit.tree}
+
+
+def _collaborator_edits(tmp_path: Path, file_name: str, text: str) -> None:
+    """Commit and push a change to the bare repo from the seed clone."""
+    seed = Repo(tmp_path / "_seed")
+    (tmp_path / "_seed" / file_name).write_text(text, newline="\n")
+    seed.index.add([file_name])
+    seed.index.commit("collaborator edit")
+    seed.remotes.origin.push().raise_if_error()
+
+
+def test_unpushed_commit_is_replayed_onto_collaborator_edit(bare_repo):
+    """Unpushed work plus a remote edit used to fail every later pull and push."""
+    tmp_path, bare = bare_repo
+    run("rewrite_file", {"file_path": "main.tex", "content": "mine\n", "push": False})
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    git_ops._LAST_PULL.clear()
+
+    result = run("read_file", {"file_path": "refs.bib"})
+    assert "theirs" in result
+    assert "could not refresh" not in result
+
+    assert run("create_file", {"file_path": "new.tex", "content": "x"}).startswith("Created and")
+    assert bare.git.show("HEAD:main.tex") == "mine"
+    assert bare.git.show("HEAD:refs.bib") == "theirs"
+
+
+def test_conflicting_unpushed_commit_is_set_aside(bare_repo):
+    """A real conflict must keep both versions and leave the clone usable."""
+    tmp_path, bare = bare_repo
+    run("rewrite_file", {"file_path": "main.tex", "content": "mine\n", "push": False})
+    _collaborator_edits(tmp_path, "main.tex", "theirs\n")
+    git_ops._LAST_PULL.clear()
+
+    result = run("read_file", {"file_path": "main.tex"})
+    assert "theirs" in result
+    assert "<<<<<<<" not in result
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    [saved] = [h for h in clone.heads if h.name.startswith("overleaf-mcp-unpushed-")]
+    assert saved.name in result
+    assert clone.git.show(f"{saved.name}:main.tex") == "mine"
+    assert "+mine" in run("get_diff", {"from_ref": "HEAD", "to_ref": saved.name})
+
+    assert "Synced project" in run("sync_project", {})
+    edit = {"file_path": "main.tex", "old_string": "theirs", "new_string": "merged"}
+    assert run("edit_file", edit).startswith("Edited and pushed")
+    assert bare.git.show("HEAD:main.tex") == "merged"
+
+
+def test_uncommitted_work_survives_divergence(bare_repo):
+    """With a dirty tree nothing may be replayed, set aside, or discarded."""
+    tmp_path, _ = bare_repo
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    run("rewrite_file", {"file_path": "main.tex", "content": "mine\n", "push": False})
+    (clone_path / "main.tex").write_text("uncommitted\n")
+    _collaborator_edits(tmp_path, "main.tex", "theirs\n")
+    git_ops._LAST_PULL.clear()
+
+    assert "could not refresh" in run("read_file", {"file_path": "main.tex"})
+    assert (clone_path / "main.tex").read_text() == "uncommitted\n"
+    assert Repo(clone_path).git.show("HEAD:main.tex") == "mine"
+
+
+def test_token_is_sent_on_first_request():
+    """Without this, git spends an extra round trip on a 401 per pull and push."""
+    url = "https://git:tok@git.overleaf.com/abc"
+    assert Git().config("--get-urlmatch", "http.proactiveAuth", url) == "basic"
 
 
 def test_get_sections_finds_sections(bare_repo):

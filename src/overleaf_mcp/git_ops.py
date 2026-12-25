@@ -104,6 +104,14 @@ def _is_transient_pull_error(message: str) -> bool:
 os.environ.setdefault("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
 os.environ.setdefault("GIT_HTTP_LOW_SPEED_TIME", "30")
 
+# Send the token with the first request. By default Git asks without it, gets a
+# 401 and asks again: an extra round trip on every clone, pull and push.
+# Git older than 2.46 ignores the setting.
+if OVERLEAF_GIT_URL.startswith("https://") and "GIT_CONFIG_COUNT" not in os.environ:
+    os.environ["GIT_CONFIG_COUNT"] = "1"
+    os.environ["GIT_CONFIG_KEY_0"] = f"http.{OVERLEAF_GIT_URL}.proactiveAuth"
+    os.environ["GIT_CONFIG_VALUE_0"] = "basic"
+
 
 class StaleRepoWarning(Exception):
     """Signal that we couldn't refresh from upstream but have a local snapshot.
@@ -357,6 +365,38 @@ def validate_path(base_path: Path, target_path: str) -> Path:
     return resolved
 
 
+def _pull(repo: Repo) -> None:
+    """Pull, replaying unpushed commits if Overleaf has changed since they were made.
+
+    Commits stay unpushed after ``push=False`` or a failed push. Once Overleaf
+    also moves on, a plain pull fails, and so does every pull and push after it.
+    If the replay conflicts, the commits are kept on a branch instead.
+    """
+    try:
+        # Explicit, so the user's pull.* settings can't start a merge here.
+        repo.remotes.origin.pull(ff_only=True)
+        return
+    except GitCommandError as e:
+        if "Not possible to fast-forward" not in str(e):
+            raise
+
+    try:
+        repo.git.rebase("--no-gpg-sign", "@{upstream}")  # signing could prompt and hang
+    except GitCommandError as e:
+        try:
+            repo.git.rebase("--abort")
+        except GitCommandError:
+            raise e from None  # never started, e.g. uncommitted changes in the way
+        branch = f"overleaf-mcp-unpushed-{repo.head.commit.hexsha[:8]}"
+        repo.git.branch("--force", branch)
+        repo.git.reset("--keep", "@{upstream}")
+        raise StaleRepoWarning(
+            "unpushed local commits conflict with changes made on Overleaf. The project "
+            f"now matches Overleaf; those commits are NOT on it, but are kept on local branch "
+            f"'{branch}' (see get_diff from_ref='HEAD' to_ref='{branch}')"
+        ) from None
+
+
 def ensure_repo(
     project: ProjectConfig,
     *,
@@ -439,7 +479,7 @@ def ensure_repo(
         age,
     )
     try:
-        origin.pull()
+        _pull(repo)
         _LAST_PULL[cache_key] = now
     except GitCommandError as e:
         raw_msg = str(e).strip()
@@ -466,7 +506,7 @@ def ensure_repo(
             )
             time.sleep(delay)
             try:
-                origin.pull()
+                _pull(repo)
                 _LAST_PULL[cache_key] = time.monotonic()
                 return repo
             except GitCommandError as retry_e:

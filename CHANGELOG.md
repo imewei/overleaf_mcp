@@ -8,6 +8,9 @@ follows [SemVer](https://semver.org/).
 
 ### Changed
 
+- **One less round trip per clone, pull and push** — the token is sent with the
+  first request instead of after a 401. A pull from overleaf.com with nothing
+  new: 605 ms → 495 ms (median of 12). Needs Git 2.46+; older Git is unaffected.
 - **Responses are half the size** — tool text is no longer sent a second
   time as `structuredContent` (a 97 KB `read_file` was 194 KB on the wire).
   Clients that read `structuredContent.result` must read the text content.
@@ -25,6 +28,11 @@ follows [SemVer](https://semver.org/).
   return an error saying the change is not on Overleaf.
 - **A push that collided with an edit on Overleaf blocked all later writes.**
   The rejected commit is now undone, so the edit can be retried.
+- **An unpushed commit could block a project for good.** After `push=False` or
+  a push that failed on the network, any edit on Overleaf made every later pull
+  and push fail. Unpushed commits are now replayed on top. If they conflict,
+  they are kept on a local `overleaf-mcp-unpushed-*` branch, and the response
+  says so.
 - `list_files` and `status_summary` reported no files when the cache path
   contained a dot directory, as the MCPB bundle's default does.
 
