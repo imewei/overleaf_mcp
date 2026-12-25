@@ -47,7 +47,7 @@ _CONFIG_CACHE: tuple[float, Config] | None = None
 
 def _parse_config_file(config_path: Path) -> Config:
     """Parse overleaf_config.json into a Config. Pure function, no side effects."""
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         data = json.load(f)
 
     projects = {}

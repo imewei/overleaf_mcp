@@ -186,6 +186,16 @@ def _pull_cache_key(project: ProjectConfig) -> tuple[str, str]:
     return (project.project_id, token_hash)
 
 
+def _is_fresh(cache_key: tuple[str, str]) -> bool:
+    """Whether the last successful pull is recent enough to skip the network."""
+    last = _LAST_PULL.get(cache_key)
+    # Missing key ⇒ infinitely stale (never pulled). Using a 0.0 sentinel would
+    # make "never pulled" look like "pulled at monotonic t=0", which on a fresh
+    # process with a young monotonic clock (e.g. freshly-booted CI runner where
+    # time.monotonic() < TTL) causes the first pull to be silently suppressed.
+    return last is not None and (time.monotonic() - last) < _pull_ttl()
+
+
 class _RWLock:
     """Async reader-writer lock with writer priority.
 
@@ -302,7 +312,16 @@ def _shallow_clone_kwargs() -> dict[str, Any]:
 
 
 def get_repo_path(project_id: str) -> Path:
-    """Get the local repository path for a project."""
+    """Get the local repository path for a project.
+
+    Tools accept ``project_id`` from the model. A path here ('../x', '/x') would
+    open an unrelated repo and point its origin at Overleaf, token included.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", project_id):
+        raise ValueError(
+            f"Invalid project ID '{project_id}': use the ID from the project URL "
+            "(letters, digits, '-' and '_')"
+        )
     return Path(TEMP_DIR) / project_id
 
 
@@ -324,10 +343,17 @@ def _build_git_url(project: ProjectConfig) -> str:
 
 
 def validate_path(base_path: Path, target_path: str) -> Path:
-    """Validate that target path doesn't escape the repository root."""
-    resolved = (base_path / target_path).resolve()
-    if not str(resolved).startswith(str(base_path.resolve())):
+    """Validate that target path stays in the working tree, outside ``.git``.
+
+    ``.git/config`` holds the auth token and can name commands Git will run.
+    """
+    base = base_path.resolve()
+    resolved = (base / target_path).resolve()
+    if not resolved.is_relative_to(base):
         raise ValueError(f"Path '{target_path}' escapes repository root")
+    # lower(): '.GIT' is the same directory on macOS and Windows.
+    if ".git" in (part.lower() for part in resolved.relative_to(base).parts):
+        raise ValueError(f"Path '{target_path}' is inside Git metadata")
     return resolved
 
 
@@ -395,21 +421,17 @@ def ensure_repo(
 
     now = time.monotonic()
     last = _LAST_PULL.get(cache_key)
-    # Missing key ⇒ infinitely stale (never pulled). Using a 0.0 sentinel would
-    # make "never pulled" look like "pulled at monotonic t=0", which on a fresh
-    # process with a young monotonic clock (e.g. freshly-booted CI runner where
-    # time.monotonic() < TTL) causes the first pull to be silently suppressed.
-    if not force_pull and last is not None and (now - last) < _pull_ttl():
+    age = (now - last) if last is not None else float("inf")
+    if not force_pull and _is_fresh(cache_key):
         # Within TTL window — skip the network entirely.
         logger.debug(
             "pull suppressed by TTL (age=%.1fs, ttl=%.1fs, project=%s)",
-            now - last,
+            age,
             _pull_ttl(),
             project.project_id,
         )
         return repo
 
-    age = (now - last) if last is not None else float("inf")
     logger.debug(
         "pulling project %s (force=%s, age=%.1fs)",
         project.project_id,
@@ -635,11 +657,13 @@ async def acquire_project(
 
     This is the single entry point for every tool branch. Design:
 
+      Fast path (read mode, last pull within the TTL): shared lock only.
+      Nothing to refresh, so the read never waits for other readers.
+
       Phase 1 (refresh, exclusive): runs :func:`ensure_repo` under the
       writer lock. Holding exclusive here serializes concurrent pulls
       against the same project — necessary because two parallel pulls
-      race on ``.git/HEAD`` and ``.git/index``. For TTL-cache-fresh calls
-      the writer lock is held for ~µs (no I/O happens). On
+      race on ``.git/HEAD`` and ``.git/index``. On
       :class:`StaleRepoWarning` the local snapshot is served with a
       visible warning attached.
 
@@ -673,6 +697,18 @@ async def acquire_project(
     stale = False
 
     try:
+        # Checked before locking: a stale reader must queue only once, for the refresh.
+        repo_path = get_repo_path(project.project_id)
+        if (
+            mode == "read"
+            and not force_pull
+            and _is_fresh(_pull_cache_key(project))
+            and repo_path.exists()
+        ):
+            async with rwlock.shared():
+                yield ToolContext(repo=await _run_blocking(Repo, repo_path))
+                return
+
         # --- First refresh attempt under exclusive lock ---
         async with rwlock.exclusive():
             repo, warnings, stale, transient_msg = await _refresh_once(

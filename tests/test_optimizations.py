@@ -1142,6 +1142,23 @@ def test_tools_list_schema_stays_under_byte_budget():
 # ---------------------------------------------------------------------------
 
 
+def test_fresh_reader_does_not_wait_for_active_reader(
+    fake_project: ProjectConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Within the TTL a read must not queue behind another read's body."""
+    monkeypatch.setattr(git_ops, "TEMP_DIR", str(tmp_path))
+    (tmp_path / fake_project.project_id).mkdir()
+    git_ops._LAST_PULL[git_ops._pull_cache_key(fake_project)] = time.monotonic()
+
+    async def _run():
+        with patch("overleaf_mcp.git_ops.Repo", return_value=_make_fake_repo()):
+            async with acquire_project(fake_project):
+                # Nested on purpose: deadlocks if the second read needs exclusive access.
+                await asyncio.wait_for(_take_reader_briefly(fake_project), timeout=2)
+
+    asyncio.run(_run())
+
+
 def test_contention_writer_blocks_readers_then_readers_run_concurrently(
     fake_project: ProjectConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

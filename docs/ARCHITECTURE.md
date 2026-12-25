@@ -83,7 +83,10 @@ three guarantees:
 
 ## 3. Freshness + Concurrency (the two-phase dance)
 
-`acquire_project` is two phases glued back-to-back:
+A read whose last pull is still within `OVERLEAF_PULL_TTL` has nothing to
+refresh. It takes the shared lock, opens the repo and runs, so it never
+waits for other readers. Every other call goes through two phases glued
+back-to-back:
 
 ### Phase 1 — Refresh (always exclusive)
 
@@ -98,10 +101,9 @@ async with rwlock.exclusive():
 ```
 
 Why exclusive? Two concurrent pulls race on `.git/HEAD` and `.git/index`
-— GitPython isn't thread-safe at those touchpoints. Serializing *just
-the refresh* is cheap: when `OVERLEAF_PULL_TTL` is still valid,
-`ensure_repo` is a wall-clock check + a `Repo(...)` open. Holding
-exclusive for ~microseconds is free.
+— GitPython isn't thread-safe at those touchpoints. Exclusive access also
+waits for every active reader to finish, which is why fresh reads skip
+this phase.
 
 ### Phase 2 — Body (read-shared, write-exclusive)
 
@@ -253,7 +255,7 @@ the primitives tools compose:
 - `_run_blocking` — asyncio.to_thread + wait_for
 - `ensure_repo` — clone-or-pull with TTL
 - `acquire_project` — the context manager every tool uses
-- `validate_path` — path-escape guard (prevents `../` breakouts)
+- `validate_path` — path guard (blocks `../` breakouts and anything in `.git`)
 - `config_git_user` — idempotent `user.name` / `user.email` stamp
 
 ### `latex.py` (pure, no I/O)

@@ -31,11 +31,37 @@ from .tools import TOOLS
 # ``tools/list`` response that Claude and other MCP clients consume.
 mcp: FastMCP = FastMCP("overleaf-mcp")
 
+# Clients use these hints to auto-approve reads and run them in parallel.
+# A tool listed in neither set is advertised as destructive (the safe default).
+_READ_ONLY = {
+    "create_project",  # only builds a URL; the user creates the project
+    "list_projects",
+    "list_files",
+    "read_file",
+    "get_sections",
+    "get_section_content",
+    "list_history",
+    "get_diff",
+    "status_summary",
+}
+_ADDITIVE = {"create_file", "sync_project"}
+
 # Register every tool. We do this at import time (not lazily) so the
 # server is fully populated the moment ``mcp`` is accessed — matching
 # the behaviour of the old hand-written list_tools() coroutine.
+#
+# output_schema=None: every tool returns plain text. Left to infer, FastMCP
+# would send that text a second time as structuredContent, doubling responses.
 for _name, _fn in TOOLS.items():
-    mcp.tool(name=_name)(_fn)
+    mcp.tool(
+        name=_name,
+        output_schema=None,
+        annotations={
+            "title": _name.replace("_", " ").capitalize(),
+            "readOnlyHint": _name in _READ_ONLY,
+            "destructiveHint": _name not in _READ_ONLY | _ADDITIVE,
+        },
+    )(_fn)
 
 
 def main() -> None:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import random
 import re
 from collections.abc import Awaitable, Callable
@@ -68,6 +69,38 @@ def _decode_msg(msg: str | bytes) -> str:
     return msg if isinstance(msg, str) else msg.decode("utf-8", errors="replace")
 
 
+async def _push(repo: Repo) -> str | None:
+    """Push to Overleaf. Returns an error message, or None on success.
+
+    GitPython's ``push()`` stores a rejection on its result instead of
+    raising, so an unchecked push reports success while the edit is lost.
+    """
+    try:
+        await _run_blocking(lambda: repo.remotes.origin.push().raise_if_error())
+    except GitCommandError as e:
+        return (
+            "Error: committed locally, but the push to Overleaf failed. The change is "
+            "NOT on Overleaf yet; the next successful push will include it, so do not "
+            f"repeat the edit. {_redact_url(str(e).strip())}"
+        )
+    return None
+
+
+def _write(path: Path, content: str) -> None:
+    """Write UTF-8 with LF. Windows defaults to neither, and would garble the project."""
+    path.write_text(content, encoding="utf-8", newline="\n")
+
+
+def _project_files(repo_path: Path) -> list[Path]:
+    """Return visible files relative to the repo, without descending into ``.git``."""
+    files: list[Path] = []
+    for root, dirs, names in os.walk(repo_path):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        paths = (Path(root, n) for n in names if not n.startswith("."))
+        files.extend(p.relative_to(repo_path) for p in paths if p.is_file())
+    return files
+
+
 # --- Common parameter annotations (reused across tools) -------------------
 
 _ProjectName = Annotated[
@@ -111,16 +144,15 @@ async def create_project(
     Returns an ``overleaf.com/docs?snip_uri=...`` URL that the user opens
     in their browser to create the project. The human click is by design,
     not a limitation we can work around.
-
-    Rationale (verified 2026-04-16): Overleaf's only publicly documented
-    "developer API" is this snip_uri form endpoint (see overleaf.com/devs).
-    There is NO documented REST endpoint for server-to-server project
-    creation — git tokens authenticate git transport only, and the
-    available REST surface is limited to operations on already-existing
-    projects. Third-party libraries (pyoverleaf etc.) rely on session
-    cookies or reverse-engineered internal endpoints, which are ToS-risky
-    and fragile. The snip_uri pattern is the supported path.
     """
+    # Rationale (verified 2026-04-16): Overleaf's only publicly documented
+    # "developer API" is this snip_uri form endpoint (see overleaf.com/devs).
+    # There is NO documented REST endpoint for server-to-server project
+    # creation — git tokens authenticate git transport only, and the
+    # available REST surface is limited to operations on already-existing
+    # projects. Third-party libraries (pyoverleaf etc.) rely on session
+    # cookies or reverse-engineered internal endpoints, which are ToS-risky
+    # and fragile. The snip_uri pattern is the supported path.
     if is_zip:
         mime_type = "application/zip"
         data = content  # Already base64 encoded
@@ -181,12 +213,12 @@ async def create_file(
             )
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(content)
+        _write(target_path, content)
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push:
-            await _run_blocking(ctx.repo.remotes.origin.push)
+        if push and (error := await _push(ctx.repo)):
+            return ctx.wrap(error)
 
         return ctx.wrap(f"Created{' and pushed' if push else ''} '{file_path}'")
 
@@ -246,14 +278,9 @@ async def list_files(
     repo_path = get_repo_path(project.project_id)
 
     async with acquire_project(project, force_pull=False) as ctx:
-        files = []
-        for path in repo_path.rglob("*"):
-            if path.is_file() and not any(part.startswith(".") for part in path.parts):
-                rel_path = path.relative_to(repo_path)
-                if not extension or path.suffix == extension:
-                    files.append(str(rel_path))
-
-        files.sort()
+        files = sorted(
+            str(f) for f in _project_files(repo_path) if not extension or f.suffix == extension
+        )
 
         if not files:
             return ctx.wrap(f"No files found{' with extension ' + extension if extension else ''}")
@@ -305,7 +332,7 @@ async def read_file(
         if not target_path.exists():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text()
+        content = target_path.read_text(encoding="utf-8")
         truncated = len(content) > max_bytes
         if truncated:
             content = content[:max_bytes]
@@ -335,7 +362,7 @@ async def get_sections(
         if not target_path.exists():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text()
+        content = target_path.read_text(encoding="utf-8")
         sections = parse_sections(content)
 
         if not sections:
@@ -366,7 +393,7 @@ async def get_section_content(
         if not target_path.exists():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text()
+        content = target_path.read_text(encoding="utf-8")
         section_content = get_section_by_title(content, section_title)
 
         if section_content is None:
@@ -485,6 +512,9 @@ async def get_diff(
     """
     if mode not in {"unified", "stat", "name-only"}:
         return f"Error: unknown diff mode '{mode}'. Valid modes: 'unified', 'stat', 'name-only'."
+    # A ref starting with "-" is parsed as an option; --output= writes any file.
+    if from_ref.startswith("-") or (to_ref and to_ref.startswith("-")):
+        return "Error: from_ref and to_ref must be Git references, not options."
 
     project = resolve_project(project_name, git_token, project_id)
     context_lines = max(0, min(10, context_lines))
@@ -559,14 +589,8 @@ async def status_summary(
 
     async with acquire_project(project, force_pull=False) as ctx:
         # File inventory
-        all_files = []
-        tex_files = []
-        for p in repo_path.rglob("*"):
-            if p.is_file() and not any(part.startswith(".") for part in p.parts):
-                rel = str(p.relative_to(repo_path))
-                all_files.append(rel)
-                if p.suffix == ".tex":
-                    tex_files.append(rel)
+        all_files = _project_files(repo_path)
+        tex_files = [f for f in all_files if f.suffix == ".tex"]
 
         # Latest commit
         try:
@@ -590,7 +614,7 @@ async def status_summary(
         main_tex = None
         for tf in tex_files:
             full = repo_path / tf
-            text = full.read_text(errors="replace")
+            text = full.read_text(encoding="utf-8", errors="replace")
             if r"\documentclass" in text or r"\begin{document}" in text:
                 main_tex = tf
                 sections = parse_sections(text)
@@ -646,7 +670,7 @@ async def edit_file(
         if not target_path.exists():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text()
+        content = target_path.read_text(encoding="utf-8")
 
         if old_string not in content:
             preview = content[:500] + "..." if len(content) > 500 else content
@@ -669,12 +693,12 @@ async def edit_file(
             )
 
         new_content = content.replace(old_string, new_string, 1)
-        target_path.write_text(new_content)
+        _write(target_path, new_content)
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push:
-            await _run_blocking(ctx.repo.remotes.origin.push)
+        if push and (error := await _push(ctx.repo)):
+            return ctx.wrap(error)
 
         return ctx.wrap(f"Edited{' and pushed' if push else ''} '{file_path}'")
 
@@ -713,12 +737,12 @@ async def rewrite_file(
                 f"No changes were written."
             )
 
-        target_path.write_text(content)
+        _write(target_path, content)
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push:
-            await _run_blocking(ctx.repo.remotes.origin.push)
+        if push and (error := await _push(ctx.repo)):
+            return ctx.wrap(error)
 
         return ctx.wrap(f"Rewrote{' and pushed' if push else ''} '{file_path}'")
 
@@ -751,7 +775,7 @@ async def update_section(
         if not target_path.exists():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text()
+        content = target_path.read_text(encoding="utf-8")
         sections = parse_sections(content)
 
         section = None
@@ -785,12 +809,12 @@ async def update_section(
             content[:header_end] + "\n" + new_content.strip() + "\n" + content[section["end_pos"] :]
         )
 
-        target_path.write_text(new_file_content)
+        _write(target_path, new_file_content)
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push:
-            await _run_blocking(ctx.repo.remotes.origin.push)
+        if push and (error := await _push(ctx.repo)):
+            return ctx.wrap(error)
 
         return ctx.wrap(f"Updated section '{section_title}'{' and pushed' if push else ''}")
 
@@ -920,8 +944,8 @@ async def delete_file(
         ctx.repo.index.remove([file_path])
         target_path.unlink()
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push:
-            await _run_blocking(ctx.repo.remotes.origin.push)
+        if push and (error := await _push(ctx.repo)):
+            return ctx.wrap(error)
 
         return ctx.wrap(f"Deleted{' and pushed' if push else ''} '{file_path}'")
 
@@ -1011,10 +1035,13 @@ async def list_tools() -> list[Any]:
             input_schema["required"] = required
 
         out.append(
-            MCPTool(
-                name=name,
-                description=(fn.__doc__ or "").strip().split("\n\n")[0],
-                inputSchema=input_schema,
+            # Wire names via model_validate: the Python field name differs in mcp 1.x and 2.x.
+            MCPTool.model_validate(
+                {
+                    "name": name,
+                    "description": (fn.__doc__ or "").strip().split("\n\n")[0],
+                    "inputSchema": input_schema,
+                }
             )
         )
     return out

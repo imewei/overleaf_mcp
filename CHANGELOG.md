@@ -4,6 +4,44 @@ All notable changes to this project. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning
 follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **Responses are half the size** — tool text is no longer sent a second
+  time as `structuredContent` (a 97 KB `read_file` was 194 KB on the wire).
+  Clients that read `structuredContent.result` must read the text content.
+- **Fresh reads no longer wait for other reads** — within
+  `OVERLEAF_PULL_TTL`, a read takes only the shared lock. `read_file` behind
+  in-flight git reads: ~30 ms → ~4 ms.
+- **File listing skips `.git`** — `list_files` and `status_summary` no longer
+  walk the object store (74 ms → 1.6 ms with 5 000 loose objects).
+- **Tool annotations** — every tool advertises `title`, `readOnlyHint` and
+  `destructiveHint`, so clients can auto-approve and parallelize reads.
+
+### Fixed
+
+- **Rejected pushes were reported as success.** All five write tools now
+  return an error saying the change is not on Overleaf.
+- `list_files` and `status_summary` reported no files when the cache path
+  contained a dot directory, as the MCPB bundle's default does.
+
+- Files are read and written as UTF-8 with LF on every platform. Windows
+  used its legacy code page and CRLF, garbling non-ASCII text.
+- `mypy` passes again with `mcp` 2.x.
+
+### Security
+
+- `project_id` must be a plain ID. A path (`../x`, `/x`) opened an unrelated
+  Git repo and rewrote its origin URL to one containing the token.
+- File tools can no longer read or write inside `.git` (which exposed the
+  auth token and allowed planting Git config), or reach a sibling clone
+  whose project ID starts with the current one.
+- `get_diff` rejects refs starting with `-`; `--output=<path>` could write
+  any file.
+
+---
+
 ## [1.1.1] — 2026-06-21
 
 ### Added

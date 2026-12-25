@@ -30,9 +30,14 @@ Read tools under the same project run **concurrently** (shared lock).
 Write tools take the writer lock — one writer at a time per project,
 across the whole process.
 
+A write whose push is rejected returns `Error: committed locally, but the
+push to Overleaf failed…`. The commit stays in the local
+clone and goes up with the next successful push.
+
 ### Response envelope
 
-By default, every tool returns a plain-text string. Set
+By default, every tool returns a plain-text string, sent once as text
+content (no `structuredContent` copy). Set
 `OVERLEAF_STRUCTURED=1` to append a parse-friendly tail:
 
 ```

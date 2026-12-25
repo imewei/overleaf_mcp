@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from fastmcp import Client
 
 from overleaf_mcp import server
 from overleaf_mcp.tools import TOOLS
@@ -30,6 +31,29 @@ def test_every_tool_in_registry_is_registered_on_mcp():
         f"Registration drift — in TOOLS but not on mcp: {expected - registered}; "
         f"on mcp but not in TOOLS: {registered - expected}"
     )
+
+
+def test_text_is_sent_once_and_every_tool_is_annotated():
+    """Guards response size: a structured copy of the text doubles every reply."""
+
+    async def _run():
+        async with Client(server.mcp) as client:
+            return await client.list_tools(), await client.call_tool("list_projects", {})
+
+    tools, result = asyncio.run(_run())
+    assert result.structured_content is None
+    hints = {t.name: t.annotations.model_dump(by_alias=True) for t in tools}
+    assert all(h["title"] for h in hints.values())
+    assert {n for n, h in hints.items() if h["destructiveHint"]} == {
+        "edit_file",
+        "rewrite_file",
+        "update_section",
+        "delete_file",
+    }
+    writes = {"create_file", "sync_project"}
+    assert {
+        n for n, h in hints.items() if not h["readOnlyHint"] and not h["destructiveHint"]
+    } == writes
 
 
 def test_main_delegates_to_mcp_run(monkeypatch: pytest.MonkeyPatch):

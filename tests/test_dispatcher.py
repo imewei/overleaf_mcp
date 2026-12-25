@@ -237,6 +237,96 @@ def test_read_file_rejects_path_traversal(bare_repo):
     """validate_path must block paths escaping the repo root."""
     with pytest.raises(ValueError, match="escapes repository root"):
         run("read_file", {"file_path": "../../etc/passwd"})
+    # A sibling clone whose name extends this one passes a plain prefix check.
+    with pytest.raises(ValueError, match="escapes repository root"):
+        run("read_file", {"file_path": f"../{PROJECT_ID}-other/main.tex"})
+
+
+@pytest.mark.parametrize("path", [".git/config", ".GIT/config", "sub/../.git/config"])
+def test_git_metadata_is_unreachable(bare_repo, path):
+    """.git/config holds the token and can run commands: no reads, no writes."""
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    config = tmp_path / "overleaf_cache" / PROJECT_ID / ".git" / "config"
+    before = config.read_text()
+    with pytest.raises(ValueError, match="inside Git metadata"):
+        run("read_file", {"file_path": path})
+    with pytest.raises(ValueError, match="inside Git metadata"):
+        run("rewrite_file", {"file_path": path, "content": "pwned"})
+    assert config.read_text() == before
+
+
+@pytest.mark.parametrize("tool", ["read_file", "rewrite_file", "sync_project"])
+@pytest.mark.parametrize("absolute", [True, False])
+def test_project_id_cannot_reach_other_repos(bare_repo, tool, absolute):
+    """A path as project_id opened that repo and rewrote its origin URL."""
+    tmp_path, _ = bare_repo
+    run("list_files", {})  # the cache must exist for '../' to resolve
+    other = Repo(tmp_path / "_seed")
+    origin = other.remotes.origin.url
+    args = {"project_id": str(tmp_path / "_seed") if absolute else "../_seed", "git_token": "t"}
+    if tool != "sync_project":
+        args["file_path"] = "main.tex"
+    if tool == "rewrite_file":
+        args["content"] = "pwned"
+    with pytest.raises(ValueError, match="Invalid project ID"):
+        run(tool, args)
+    assert other.remotes.origin.url == origin
+    assert not other.is_dirty()
+
+
+def test_writes_are_utf8_with_lf_on_every_platform(bare_repo):
+    """Meaningful on Windows, whose defaults are a legacy code page and CRLF."""
+    _, bare = bare_repo
+    first, last = "\\section{Résumé}\nα ≈ β\n", "\\section{Résumé}\nα ≈ γ\n"
+    run("create_file", {"file_path": "u.tex", "content": first})
+    run("edit_file", {"file_path": "u.tex", "old_string": "β", "new_string": "γ"})
+    assert bare.head.commit.tree["u.tex"].data_stream.read() == last.encode("utf-8")
+    assert "α ≈ γ" in run("read_file", {"file_path": "u.tex"})
+
+
+def test_get_diff_rejects_options_as_refs(bare_repo):
+    """--output= would let a read-only tool write any file."""
+    target = bare_repo[0] / "injected.txt"
+    for args in ({"from_ref": f"--output={target}"}, {"to_ref": f"--output={target}"}):
+        assert "must be Git references" in run("get_diff", args)
+    assert not target.exists()
+
+
+def test_files_listed_when_cache_is_under_a_dot_directory(bare_repo, monkeypatch):
+    """The MCPB bundle's default cache is ~/.overleaf_mcp/cache."""
+    monkeypatch.setattr(git_ops, "TEMP_DIR", str(bare_repo[0] / ".hidden" / "cache"))
+    listing = run("list_files", {})
+    assert "main.tex" in listing
+    assert ".git" not in listing
+    assert "Files: 2 total, 1 .tex" in run("status_summary", {})
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("create_file", {"file_path": "new.tex", "content": "X"}),
+        ("edit_file", {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}),
+        ("rewrite_file", {"file_path": "main.tex", "content": "X"}),
+        (
+            "update_section",
+            {"file_path": "main.tex", "section_title": "Methods", "new_content": "X"},
+        ),
+        ("delete_file", {"file_path": "refs.bib"}),
+    ],
+)
+def test_rejected_push_is_reported(bare_repo, tool, args):
+    """GitPython does not raise on a rejected push; the tool must still say so."""
+    _, bare = bare_repo
+    head = bare.head.commit.hexsha
+    hook = Path(bare.git_dir) / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    result = run(tool, args)
+    assert result.startswith("Error: committed locally")
+    assert "and pushed" not in result
+    assert bare.head.commit.hexsha == head
 
 
 def test_get_sections_finds_sections(bare_repo):
