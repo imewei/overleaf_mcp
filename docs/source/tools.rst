@@ -1,7 +1,7 @@
 Tool reference
 ==============
 
-All 15 MCP tools, grouped by CRUD category. Schemas are inferred from
+All 17 MCP tools, grouped by CRUD category. Schemas are inferred from
 ``Annotated[..., Field(...)]`` signatures in
 :mod:`overleaf_mcp.tools` by FastMCP 3.x — the RST below is a
 human-oriented summary, not the wire schema.
@@ -67,8 +67,9 @@ Refresh semantics
       - ``read``
       - Yes — may serve from local snapshot if <
         :envvar:`OVERLEAF_PULL_TTL` old
-    * - Write (``create_file``, ``edit_file``, ``rewrite_file``,
-        ``update_section``, ``delete_file``)
+    * - Write (``create_file``, ``edit_file``, ``edit_files``,
+        ``rewrite_file``, ``update_section``, ``delete_file``,
+        ``push_pending``)
       - ``true``
       - ``write``
       - No — always pulls before commit
@@ -425,6 +426,31 @@ Replace an exact string match. Old text must occur **exactly once**.
 changes are written and the response describes the mismatch (zero) or
 count (many). Safer than a regex-based replacer for LLM-generated edits.
 
+.. _tool-edit-files:
+
+``edit_files`` (batch edit)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Make several exact replacements, in one or more files, as **one** commit
+and push. Ten edits cost one pull and one push instead of ten of each.
+
+.. list-table::
+    :header-rows: 1
+    :widths: 18 14 14 54
+
+    * - Param
+      - Type
+      - Required
+      - Description
+    * - ``edits``
+      - ``list``
+      - ✓
+      - Objects with ``file_path``, ``old_string`` and ``new_string``,
+        applied in order; a later edit sees the earlier ones
+
+**Error policy:** all or nothing. If any edit fails, no file is changed
+and the response names the edit that failed.
+
 .. _tool-rewrite-file:
 
 ``rewrite_file``
@@ -460,8 +486,8 @@ for small changes — smaller diffs, easier human review.
 ~~~~~~~~~~~~~~~~~~
 
 Replace the body of a LaTeX section by its title. The header itself is
-preserved; only the content between this section and the next is
-rewritten.
+preserved; only the content up to the next heading of any level
+(including a subsection) or ``\\end{document}`` is rewritten.
 
 .. list-table::
     :header-rows: 1
@@ -515,6 +541,17 @@ No tool-specific parameters — accepts only the shared
     * - ``Error syncing: ...``
       - Upstream refused; shown verbatim (this is where auth/ref
         errors surface)
+
+.. _tool-push-pending:
+
+``push_pending``
+~~~~~~~~~~~~~~~~
+
+Push commits that exist only locally, left by ``push=false`` or by a push
+that failed. Pulls first and places them on top of newer changes from
+Overleaf. If Overleaf rejects the push, the commits are kept.
+
+No tool-specific parameters.
 
 Delete
 ------

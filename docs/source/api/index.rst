@@ -17,7 +17,7 @@ Module index
     * - :doc:`server`
       - Transport layer (FastMCP 3.x) — ``~40`` lines, tool-agnostic.
     * - :doc:`tools`
-      - 15 async tool implementations + ``TOOLS`` dict + dispatcher shim.
+      - 17 async tool implementations + ``TOOLS`` dict + dispatcher shim.
     * - :doc:`git_ops`
       - Clone/pull, reader-writer lock, TTL cache, retry, timeouts, envelope.
     * - :doc:`config`

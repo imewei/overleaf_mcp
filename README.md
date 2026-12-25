@@ -4,7 +4,7 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that p
 
 ## Features
 
-### 15 Tools for Complete Project Management
+### 17 Tools for Complete Project Management
 
 | Category | Tool | Description |
 |----------|------|-------------|
@@ -19,9 +19,11 @@ A [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server that p
 | | `get_diff` | Compare versions — `unified` / `stat` / `name-only` modes |
 | | `status_summary` | One-call project overview (files + last commit + section tree) |
 | **Update** | `edit_file` | **Surgical edit** — replace specific text (old_string → new_string) |
+| | `edit_files` | **Batch edit** — many replacements, any files, one commit and push |
 | | `rewrite_file` | Replace entire file contents |
 | | `update_section` | Update a specific LaTeX section by title |
 | | `sync_project` | Force-pull latest changes from Overleaf (bypasses TTL cache) |
+| | `push_pending` | Push commits still waiting locally (`push=false` or a failed push) |
 | **Delete** | `delete_file` | Remove files from projects |
 
 For the full per-tool parameter reference, see [`docs/API.md`](docs/API.md).
@@ -299,7 +301,7 @@ Once configured, you can ask the AI assistant:
 | `OVERLEAF_GIT_TOKEN` | - | Default git token (single-project mode) |
 | `OVERLEAF_GIT_AUTHOR_NAME` | `Overleaf MCP` | Git commit author name |
 | `OVERLEAF_GIT_AUTHOR_EMAIL` | `mcp@overleaf.local` | Git commit author email |
-| `OVERLEAF_PULL_TTL` | `30` | Seconds within which a successful pull is considered fresh enough to skip on subsequent read-only tools. Write tools (`edit_file`, `rewrite_file`, `create_file`, `update_section`, `delete_file`) and `sync_project` always bypass this cache. Set to `0` to pull on every tool call (previous behavior). |
+| `OVERLEAF_PULL_TTL` | `30` | Seconds within which a successful pull is considered fresh enough to skip on subsequent read-only tools. Write tools (`edit_file`, `edit_files`, `rewrite_file`, `create_file`, `update_section`, `delete_file`), `push_pending` and `sync_project` always bypass this cache. Set to `0` to pull on every tool call (previous behavior). |
 | `OVERLEAF_GIT_TIMEOUT` | `60` | Hard upper bound (seconds) on any blocking Git operation. Protects against an unresponsive Overleaf endpoint hanging the server. |
 | `OVERLEAF_GIT_URL` | `https://git.overleaf.com` | Base URL for the Overleaf Git endpoint. Override for self-hosted deployments or test fixtures (point at a `file://` bare repo). |
 | `OVERLEAF_SHALLOW_CLONE` | `0` | Set to `1` to use shallow clones (`--depth=N`) for new projects. Dramatically reduces cold-start time and disk usage for multi-GB projects, at the cost of limiting `list_history` to the shallow depth. |
@@ -351,7 +353,7 @@ staleness impossible — callers always know whether data is live or cached.
 ```
 src/overleaf_mcp/
 ├── server.py     transport layer (FastMCP 3.x) — tiny by design
-├── tools.py      15 async tool implementations + dispatcher shim
+├── tools.py      17 async tool implementations + dispatcher shim
 ├── git_ops.py    clone/pull, RW lock, TTL cache, timeouts, retry
 ├── latex.py      pure LaTeX section parser (re-usable, no I/O)
 ├── config.py     pydantic models + config-file / env-var loading

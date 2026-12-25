@@ -92,7 +92,14 @@ def test_write_tools_have_dry_run_and_push():
     from overleaf_mcp.tools import list_tools
 
     tools = asyncio.run(list_tools())
-    write_tool_names = ["edit_file", "rewrite_file", "update_section", "create_file", "delete_file"]
+    write_tool_names = [
+        "edit_file",
+        "edit_files",
+        "rewrite_file",
+        "update_section",
+        "create_file",
+        "delete_file",
+    ]
     for tool_name in write_tool_names:
         tool = next(t for t in tools if t.name == tool_name)
         props = tool.inputSchema["properties"]

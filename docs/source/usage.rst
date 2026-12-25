@@ -44,6 +44,9 @@ an explicit error if the target string appears zero or multiple times.
     "In the 'Introduction' section of main.tex, replace
      'preliminary results' with 'final results'."
 
+For several replacements at once, use ``edit_files``: one commit and one
+push, and nothing is written if any of them fails to match.
+
 For whole-file replacements, use ``rewrite_file``. For section-level
 replacements where you only know the title (not the exact text), use
 ``update_section``.

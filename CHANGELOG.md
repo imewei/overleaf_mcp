@@ -6,6 +6,13 @@ follows [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **`edit_files`** — several replacements across files in one commit and push.
+  Ten edits take one pull and one push instead of ten of each. All or nothing.
+- **`push_pending`** — pushes commits left local by `push=false` or a failed
+  push. Before, only making another edit would send them.
+
 ### Changed
 
 - **One less round trip per clone, pull and push** — the token is sent with the

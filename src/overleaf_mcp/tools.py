@@ -29,6 +29,7 @@ from urllib.parse import quote
 
 from git import GitCommandError, PushInfo, Repo
 from pydantic import Field
+from typing_extensions import TypedDict  # pydantic needs this one before Python 3.12
 
 from .config import ProjectConfig, load_config, resolve_project
 from .git_ops import (
@@ -70,35 +71,44 @@ def _decode_msg(msg: str | bytes) -> str:
     return msg if isinstance(msg, str) else msg.decode("utf-8", errors="replace")
 
 
-async def _push(repo: Repo, project: ProjectConfig) -> str | None:
-    """Push the commit just made. Returns an error message, or None on success.
+async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str | None:
+    """Push local commits. Returns an error message, or None on success.
 
     GitPython's ``push()`` stores a rejection on its result instead of
     raising, so an unchecked push reports success while the edit is lost.
 
-    A rejected commit is undone, so the edit can be retried on the current text.
+    A rejected commit is undone, so the edit can be retried on the current text,
+    unless ``undo`` is false because the caller did not just make it.
     If Overleaf was unreachable it is kept, and the next pull replays it.
     """
     try:
         result = await _run_blocking(repo.remotes.origin.push)
         rejected = [i for i in result if i.flags & (PushInfo.REJECTED | PushInfo.REMOTE_REJECTED)]
         if rejected:
+            _LAST_PULL.pop(_pull_cache_key(project), None)  # next read must refresh
+            reason = _redact_url(rejected[0].summary.strip())
+            if not undo:
+                return (
+                    "Error: Overleaf rejected the push. The commits are kept locally and are "
+                    "NOT on Overleaf yet. The project probably changed on Overleaf: call "
+                    "push_pending again. If that fails too, sync_project shows why. "
+                    f"{reason}"
+                )
             # reset --keep spares uncommitted work but trusts the index's file
             # stats, which GitPython leaves blank; status refreshes them.
             await _run_blocking(repo.git.status)
             await _run_blocking(repo.git.reset, "--keep", "HEAD~1")
-            _LAST_PULL.pop(_pull_cache_key(project), None)  # next read must refresh
             return (
                 "Error: Overleaf rejected the push, so the change was NOT saved and the "
                 "local commit was undone. The project probably changed on Overleaf: read "
-                f"the file again, then retry. {_redact_url(rejected[0].summary.strip())}"
+                f"the file again, then retry. {reason}"
             )
         result.raise_if_error()
     except GitCommandError as e:
         return (
             "Error: committed locally, but the push to Overleaf failed. The change is "
-            "NOT on Overleaf yet; the next successful push will include it, so do not "
-            f"repeat the edit. {_redact_url(str(e).strip())}"
+            "NOT on Overleaf yet; do not repeat the edit. push_pending or the next "
+            f"successful edit will send it. {_redact_url(str(e).strip())}"
         )
     return None
 
@@ -122,21 +132,13 @@ def _project_files(repo_path: Path) -> list[Path]:
 
 _ProjectName = Annotated[
     str | None,
-    Field(description="Project identifier from config (uses default if not specified)"),
+    Field(description="Project key from config (default project if omitted)"),
 ]
-_GitToken = Annotated[str | None, Field(description="Git token override (bypasses config file)")]
-_ProjectId = Annotated[str | None, Field(description="Project ID override (bypasses config file)")]
+_GitToken = Annotated[str | None, Field(description="Use with project_id instead of config")]
+_ProjectId = Annotated[str | None, Field(description="Use with git_token instead of config")]
 _CommitMessage = Annotated[str | None, Field(description="Git commit message")]
-_DryRun = Annotated[
-    bool,
-    Field(
-        description=(
-            "If true, preview the change without writing (default: false). "
-            "Still pulls; skips write/commit/push only."
-        )
-    ),
-]
-_Push = Annotated[bool, Field(description="Whether to push after committing (default: true)")]
+_DryRun = Annotated[bool, Field(description="Preview only: still pulls, but writes nothing")]
+_Push = Annotated[bool, Field(description="If false, only commit; push_pending sends it later")]
 
 
 # === CREATE OPERATIONS ===
@@ -661,6 +663,20 @@ async def status_summary(
 # === UPDATE OPERATIONS ===
 
 
+def _match_error(content: str, old_string: str, file_path: str) -> str | None:
+    """Return why *old_string* can't be replaced, or None if it occurs exactly once."""
+    count = content.count(old_string)
+    if count == 0:
+        preview = content[:500] + "..." if len(content) > 500 else content
+        return f"Error: old_string not found in '{file_path}'. File preview:\n{preview}"
+    if count > 1:
+        return (
+            f"Error: old_string appears {count} times in '{file_path}'. "
+            f"Make it more specific to match exactly once."
+        )
+    return None
+
+
 async def edit_file(
     file_path: Annotated[str, Field(description="Path to the file to edit")],
     old_string: Annotated[str, Field(description="The exact text to find and replace")],
@@ -676,6 +692,7 @@ async def edit_file(
 
     The ``old_string`` must match exactly (including whitespace) and must
     occur exactly once in the file. Commits and pushes immediately.
+    For several edits, edit_files is much faster.
     """
     project = resolve_project(project_name, git_token, project_id)
     repo_path = get_repo_path(project.project_id)
@@ -689,18 +706,8 @@ async def edit_file(
 
         content = target_path.read_text(encoding="utf-8")
 
-        if old_string not in content:
-            preview = content[:500] + "..." if len(content) > 500 else content
-            return ctx.wrap(
-                f"Error: old_string not found in '{file_path}'. File preview:\n{preview}"
-            )
-
-        count = content.count(old_string)
-        if count > 1:
-            return ctx.wrap(
-                f"Error: old_string appears {count} times in '{file_path}'. "
-                f"Make it more specific to match exactly once."
-            )
+        if error := _match_error(content, old_string, file_path):
+            return ctx.wrap(error)
 
         if dry_run:
             return ctx.wrap(
@@ -718,6 +725,68 @@ async def edit_file(
             return ctx.wrap(error)
 
         return ctx.wrap(f"Edited{' and pushed' if push else ''} '{file_path}'")
+
+
+class _Edit(TypedDict):
+    file_path: Annotated[str, Field(description="Path to the file to edit")]
+    old_string: Annotated[str, Field(description="Exact text to replace; must occur exactly once")]
+    new_string: Annotated[str, Field(description="The text to replace it with")]
+
+
+async def edit_files(
+    edits: Annotated[
+        list[_Edit],
+        Field(min_length=1, description="Applied in order; later edits see earlier ones"),
+    ],
+    commit_message: _CommitMessage = None,
+    project_name: _ProjectName = None,
+    dry_run: _DryRun = False,
+    push: _Push = True,
+    git_token: _GitToken = None,
+    project_id: _ProjectId = None,
+) -> str:
+    """Make several text replacements, in one or more files, as a single commit and push.
+
+    All or nothing: if any edit fails to match, no file is changed.
+    """
+    project = resolve_project(project_name, git_token, project_id)
+    repo_path = get_repo_path(project.project_id)
+
+    async with acquire_project(project, force_pull=True, mode="write") as ctx:
+        # Keyed by resolved path, so 'a.tex' and './a.tex' are the same file.
+        contents: dict[Path, str] = {}
+        for number, edit in enumerate(edits, 1):
+            file_path, old_string = edit["file_path"], edit["old_string"]
+            target_path = validate_path(repo_path, file_path)
+            error: str | None
+            if target_path not in contents and not target_path.exists():
+                error = f"Error: File '{file_path}' not found"
+            else:
+                if target_path not in contents:
+                    contents[target_path] = target_path.read_text(encoding="utf-8")
+                error = _match_error(contents[target_path], old_string, file_path)
+            if error:
+                return ctx.wrap(
+                    f"{error}\n\nThis was edit {number} of {len(edits)}. No changes were written."
+                )
+            contents[target_path] = contents[target_path].replace(old_string, edit["new_string"], 1)
+
+        root = repo_path.resolve()
+        files = [path.relative_to(root).as_posix() for path in contents]
+        summary = f"{len(edits)} edit(s) to " + ", ".join(f"'{f}'" for f in files)
+        if dry_run:
+            return ctx.wrap(f"Dry run: would apply {summary}\nNo changes were written.")
+
+        for path, content in contents.items():
+            _write(path, content)
+
+        ctx.repo.index.add(files)
+        msg = commit_message or f"Edit {', '.join(files)}"
+        await _run_blocking(ctx.repo.index.commit, msg)
+        if push and (error := await _push(ctx.repo, project)):
+            return ctx.wrap(error)
+
+        return ctx.wrap(f"Applied{' and pushed' if push else ''} {summary}")
 
 
 async def rewrite_file(
@@ -921,6 +990,29 @@ async def sync_project(
     return f"Error syncing: {transient_msg2}"
 
 
+async def push_pending(
+    project_name: _ProjectName = None,
+    git_token: _GitToken = None,
+    project_id: _ProjectId = None,
+) -> str:
+    """Push commits that are only local, from push=false or a push that failed.
+
+    Pulls first and places them on top of any newer changes from Overleaf.
+    """
+    project = resolve_project(project_name, git_token, project_id)
+
+    async with acquire_project(project, force_pull=True, mode="write") as ctx:
+        commits = await _run_blocking(lambda: list(ctx.repo.iter_commits("@{upstream}..HEAD")))
+        if not commits:
+            return ctx.wrap("Nothing to push: there are no unpushed local commits")
+        if error := await _push(ctx.repo, project, undo=False):
+            return ctx.wrap(error)
+
+        lines = [f"Pushed {len(commits)} commit(s):"]
+        lines += [f"  {c.hexsha[:8]} {_decode_msg(c.message).strip()[:100]}" for c in commits]
+        return ctx.wrap("\n".join(lines))
+
+
 # === DELETE OPERATIONS ===
 
 
@@ -980,9 +1072,11 @@ TOOLS: dict[str, Callable[..., Awaitable[str]]] = {
     "get_diff": get_diff,
     "status_summary": status_summary,
     "edit_file": edit_file,
+    "edit_files": edit_files,
     "rewrite_file": rewrite_file,
     "update_section": update_section,
     "sync_project": sync_project,
+    "push_pending": push_pending,
     "delete_file": delete_file,
 }
 

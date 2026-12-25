@@ -14,7 +14,7 @@ Module layers
     │ server.py       transport: FastMCP 3.x, stdio             │
     │                  (~40 lines, tool-agnostic)               │
     ├───────────────────────────────────────────────────────────┤
-    │ tools.py        15 async tool implementations             │
+    │ tools.py        17 async tool implementations             │
     │                  + TOOLS dict + execute_tool() shim       │
     ├───────────────────────────────────────────────────────────┤
     │ git_ops.py      the engine room:                          │
@@ -255,7 +255,7 @@ What lives where (file-by-file)
       - Transport only. Almost never changes.
     * - ``tools.py``
       - ~1000
-      - 15 async tool implementations + ``TOOLS`` dict + dispatcher shim.
+      - 17 async tool implementations + ``TOOLS`` dict + dispatcher shim.
     * - ``git_ops.py``
       - ~750
       - Everything that touches Git or the event loop.

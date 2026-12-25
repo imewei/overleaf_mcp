@@ -14,7 +14,7 @@ All business logic lives in:
   * :mod:`~overleaf_mcp.config`  — pydantic models + config file loading
   * :mod:`~overleaf_mcp.latex`   — pure LaTeX section parsing
   * :mod:`~overleaf_mcp.git_ops` — git + async + per-project locking
-  * :mod:`~overleaf_mcp.tools`   — the 15 tool implementations
+  * :mod:`~overleaf_mcp.tools`   — the 17 tool implementations
 
 Framework swap (raw MCP SDK → FastMCP) removed ~500 LOC of hand-written
 JSON schema boilerplate. All schemas are now derived from type hints.

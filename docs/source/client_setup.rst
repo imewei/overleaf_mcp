@@ -136,7 +136,7 @@ stores it in the OS keychain.
 Verifying the hookup
 --------------------
 
-After restarting the client, the "tools available" UI should list 15
+After restarting the client, the "tools available" UI should list 17
 entries starting with ``overleaf__``. If it doesn't, the most common
 causes are:
 

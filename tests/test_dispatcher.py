@@ -1,6 +1,6 @@
 """Integration tests for every execute_tool dispatcher branch.
 
-These tests exercise the 15 MCP tool branches end-to-end against a real
+These tests exercise the MCP tool branches end-to-end against a real
 local bare git repository (``file://`` protocol). No network is touched.
 This is the coverage lift recommended in the validation report: primitive
 tests in test_optimizations.py prove the building blocks work; these tests
@@ -312,6 +312,15 @@ def test_files_listed_when_cache_is_under_a_dot_directory(bare_repo, monkeypatch
             {"file_path": "main.tex", "section_title": "Methods", "new_content": "X"},
         ),
         ("delete_file", {"file_path": "refs.bib"}),
+        (
+            "edit_files",
+            {
+                "edits": [
+                    {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"},
+                    {"file_path": "refs.bib", "old_string": "Foo", "new_string": "Baz"},
+                ]
+            },
+        ),
     ],
 )
 def test_rejected_push_is_reported_and_undone(bare_repo, tool, args):
@@ -661,6 +670,84 @@ def test_update_section_rejects_missing(bare_repo):
         },
     )
     assert "not found" in result
+
+
+def _edit(file_path: str, old: str, new: str) -> dict[str, str]:
+    return {"file_path": file_path, "old_string": old, "new_string": new}
+
+
+def test_edit_files_makes_one_commit(bare_repo):
+    _, bare = bare_repo
+    edits = [
+        _edit("main.tex", "Hello world.", "Bye."),
+        _edit("refs.bib", "Foo", "Baz"),
+        _edit("./main.tex", "Bye.", "Bye now."),  # sees the first edit, same file
+    ]
+    result = run("edit_files", {"edits": edits})
+    assert result == "Applied and pushed 3 edit(s) to 'main.tex', 'refs.bib'"
+    assert "Bye now." in bare.git.show("HEAD:main.tex")
+    assert "title={Baz}" in bare.git.show("HEAD:refs.bib")
+    assert [c.message for c in bare.iter_commits()] == [
+        "Edit main.tex, refs.bib",
+        "initial commit",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("bad", "problem"),
+    [
+        (_edit("refs.bib", "absent", "x"), "old_string not found in 'refs.bib'"),
+        (_edit("main.tex", "section", "x"), "appears 2 times"),
+        (_edit("nope.tex", "a", "b"), "File 'nope.tex' not found"),
+    ],
+)
+def test_edit_files_writes_nothing_if_one_edit_fails(bare_repo, bad, problem):
+    tmp_path, bare = bare_repo
+    result = run("edit_files", {"edits": [_edit("main.tex", "Hello", "Bye"), bad]})
+    assert result.startswith("Error:")
+    assert problem in result
+    assert "edit 2 of 2" in result
+    assert not Repo(tmp_path / "overleaf_cache" / PROJECT_ID).is_dirty()
+    assert len(list(bare.iter_commits())) == 1
+
+
+def test_edit_files_dry_run(bare_repo):
+    tmp_path, bare = bare_repo
+    args = {"edits": [_edit("main.tex", "Hello", "Bye")], "dry_run": True}
+    assert run("edit_files", args).startswith("Dry run: would apply 1 edit(s) to 'main.tex'")
+    assert not Repo(tmp_path / "overleaf_cache" / PROJECT_ID).is_dirty()
+    assert len(list(bare.iter_commits())) == 1
+
+
+def test_push_pending_sends_waiting_commits(bare_repo):
+    tmp_path, bare = bare_repo
+    for name in ("a.tex", "b.tex"):
+        run("create_file", {"file_path": name, "content": name, "push": False})
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+
+    result = run("push_pending", {})
+    assert result.startswith("Pushed 2 commit(s):")
+    assert "Add a.tex" in result
+    assert {"a.tex", "b.tex"} <= {b.path for b in bare.head.commit.tree}
+    assert bare.git.show("HEAD:refs.bib") == "theirs"
+    assert run("push_pending", {}).startswith("Nothing to push")
+
+
+def test_push_pending_keeps_commits_when_rejected(bare_repo):
+    """Nothing can recreate these commits, so a rejection must not undo them."""
+    tmp_path, bare = bare_repo
+    run("create_file", {"file_path": "a.tex", "content": "A", "push": False})
+    hook = Path(bare.git_dir) / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+
+    result = run("push_pending", {})
+    assert result.startswith("Error: Overleaf rejected the push")
+    assert "undone" not in result
+    assert (tmp_path / "overleaf_cache" / PROJECT_ID / "a.tex").exists()
+    hook.unlink()
+    assert run("push_pending", {}).startswith("Pushed 1 commit(s):")
 
 
 @pytest.mark.parametrize(

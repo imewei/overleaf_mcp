@@ -1,6 +1,6 @@
 # Overleaf MCP — Tool Reference
 
-Complete per-tool reference. The server exposes **15 MCP tools**, grouped
+Complete per-tool reference. The server exposes **17 MCP tools**, grouped
 into CRUD categories. Schemas are inferred from `Annotated[..., Field(...)]`
 signatures in `src/overleaf_mcp/tools.py` via FastMCP 3.x.
 
@@ -22,7 +22,7 @@ All tools share these common kwargs (each is optional, defaults noted):
 | Category | `force_pull` | `mode` | TTL-cache respected? |
 |----------|---|---|---|
 | **Read** (`list_files`, `read_file`, `get_sections`, `get_section_content`, `list_history`, `get_diff`, `status_summary`) | `false` | `read` | Yes — may serve from local snapshot if < `OVERLEAF_PULL_TTL` old |
-| **Write** (`create_file`, `edit_file`, `rewrite_file`, `update_section`, `delete_file`) | `true` | `write` | No — always pulls before commit |
+| **Write** (`create_file`, `edit_file`, `edit_files`, `rewrite_file`, `update_section`, `delete_file`, `push_pending`) | `true` | `write` | No — always pulls before commit |
 | **Sync** (`sync_project`) | `true` | exclusive | No — always pulls, reports hard errors |
 | **List/Create-project** (`list_projects`, `create_project`) | n/a | n/a | No Git touched |
 
@@ -34,7 +34,7 @@ If Overleaf rejects a push (usually because someone edited the project at
 the same moment), the write returns `Error: Overleaf rejected the push…` and
 its local commit is undone. Read the file again, then retry. If Overleaf is
 unreachable, the write returns `Error: committed locally…`; the commit is
-kept and goes up with the next successful push.
+kept and goes up with `push_pending` or the next successful edit.
 
 ### Response envelope
 
@@ -216,6 +216,23 @@ are written and the response describes the mismatch (zero) or count
 
 ---
 
+### `edit_files` (batch edit)
+
+Make several exact replacements, in one or more files, as **one** commit and
+push. Ten edits cost one pull and one push instead of ten of each.
+
+| Param | Type | Required | Description |
+|-------|------|---|-------------|
+| `edits` | `list` | ✓ | Objects with `file_path`, `old_string`, `new_string` |
+
+Edits apply in order, and a later edit sees the earlier ones. Each
+`old_string` must occur exactly once at that point.
+
+**Error policy:** all or nothing. If any edit fails, no file is changed and
+the response names the edit that failed.
+
+---
+
 ### `rewrite_file`
 
 Replace the entire file. Commits + pushes. Prefer `edit_file` for small
@@ -242,6 +259,19 @@ disabled for this tool — by design, this is the diagnostic escape hatch).
 | `Synced project '...'` | Pull succeeded |
 | `Warning: Local changes exist.` | Working tree is dirty; refusing to pull |
 | `Error syncing: ...` | Upstream refused; shown verbatim (this is where auth/ref errors surface) |
+
+---
+
+### `push_pending`
+
+Push commits that exist only locally, left by `push=false` or by a push that
+failed. Pulls first and places them on top of newer changes from Overleaf.
+
+| Response | Meaning |
+|---|---|
+| `Pushed N commit(s): ...` | Now on Overleaf; each commit is listed |
+| `Nothing to push: ...` | No unpushed commits. Check for a warning: conflicting commits are set aside on a local `overleaf-mcp-unpushed-*` branch |
+| `Error: Overleaf rejected the push...` | The commits are kept locally; call it again |
 
 ---
 

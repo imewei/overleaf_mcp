@@ -46,6 +46,8 @@ def test_text_is_sent_once_and_every_tool_is_annotated():
     assert all(h["title"] for h in hints.values())
     assert {n for n, h in hints.items() if h["destructiveHint"]} == {
         "edit_file",
+        "edit_files",
+        "push_pending",
         "rewrite_file",
         "update_section",
         "delete_file",

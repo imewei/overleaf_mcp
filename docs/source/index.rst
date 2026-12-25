@@ -3,7 +3,7 @@ overleaf-mcp
 
 .. rubric:: A Model Context Protocol server for Overleaf LaTeX projects.
 
-**overleaf-mcp** exposes 15 MCP tools that let an AI assistant read,
+**overleaf-mcp** exposes 17 MCP tools that let an AI assistant read,
 search, edit, create, and delete files in an Overleaf project. It talks
 to Overleaf over the supported Git integration — no scraping, no session
 cookies, no ToS-risky endpoints.
@@ -24,7 +24,7 @@ cookies, no ToS-risky endpoints.
         :link-type: doc
 
         Full per-tool catalogue: parameters, defaults, refresh semantics,
-        and error behavior for all 15 tools.
+        and error behavior for all 17 tools.
 
     .. grid-item-card:: 🏛 Architecture
         :link: architecture
@@ -43,7 +43,7 @@ cookies, no ToS-risky endpoints.
 Highlights
 ----------
 
-- **15 tools, full CRUD** — create, read, update, delete on any Overleaf
+- **17 tools, full CRUD** — create, read, update, delete on any Overleaf
   project reachable by Git token.
 - **Reader-writer locking per project** — parallel reads, exclusive writes,
   writer priority so readers can't starve writers.

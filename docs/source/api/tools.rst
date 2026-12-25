@@ -1,7 +1,7 @@
 ``overleaf_mcp.tools``
 ======================
 
-The 15 MCP tool implementations plus the ``TOOLS`` dict that registers
+The 17 MCP tool implementations plus the ``TOOLS`` dict that registers
 them. Each tool is a plain ``async def`` — tests call them directly
 without going through the MCP protocol (see ``tests/test_dispatcher.py``).
 

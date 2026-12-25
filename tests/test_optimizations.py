@@ -1076,7 +1076,7 @@ def test_acquire_project_default_mode_is_read(
 # Item 6 (OPTIMIZATION_PLAN_V2): tools/list schema byte budget
 # ---------------------------------------------------------------------------
 #
-# The 15-tool catalogue ships in every tools/list response and lives in the
+# The tool catalogue ships in every tools/list response and lives in the
 # client's context for the entire session. The plan's T7.5 argued that each
 # byte is a tradeoff (better selection vs. token cost per turn); commit
 # b3a4390 did the one-shot audit and tightened several Field descriptions.
@@ -1127,7 +1127,9 @@ def test_tools_list_schema_stays_under_byte_budget():
     # above at 15 100 (~5 % headroom) per plan's T7.5 target. Update this
     # number deliberately with a one-line commit when legitimate growth
     # happens.
-    CEILING = 15_100
+    # Raised for edit_files and push_pending (15 -> 17 tools), after trimming the
+    # parameter descriptions that every tool repeats.
+    CEILING = 16_384
 
     assert total_bytes <= CEILING, (
         f"tools/list schema is {total_bytes} bytes, exceeds ceiling {CEILING}. "
@@ -1623,18 +1625,18 @@ def test_stale_warning_contains_redacted_url_not_token(
     assert "<redacted>@" in str(excinfo.value)
 
 
-def test_tools_list_schema_has_all_fifteen_tools():
+def test_tools_list_schema_has_all_tools():
     """Companion assertion: if the byte-budget test above gets relaxed
     to accommodate a new tool, this test is what prevents silent tool
     removal — the count MUST go up, not stay the same.
 
-    As of 1.1.0: 15 tools. Tier-3 did not add or remove any.
+    15 tools as of 1.1.0; edit_files and push_pending made it 17.
     """
     from overleaf_mcp.tools import TOOLS, list_tools as _list_tools
 
     tools = asyncio.run(_list_tools())
-    assert len(tools) == len(TOOLS) == 15, (
-        f"Expected 15 tools, got {len(tools)} via list_tools() and "
+    assert len(tools) == len(TOOLS) == 17, (
+        f"Expected 17 tools, got {len(tools)} via list_tools() and "
         f"{len(TOOLS)} in the TOOLS dict. Either a tool was added (update "
         f"this number AND bump CEILING in the byte-budget test) or one was "
         f"removed (confirm that's intentional)."

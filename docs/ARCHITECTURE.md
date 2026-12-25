@@ -14,7 +14,7 @@ this.
 │ server.py       transport: FastMCP 3.x, stdio             │
 │                  (~40 lines, tool-agnostic)               │
 ├───────────────────────────────────────────────────────────┤
-│ tools.py        15 async tool implementations              │
+│ tools.py        17 async tool implementations              │
 │                  + TOOLS dict + execute_tool() shim       │
 ├───────────────────────────────────────────────────────────┤
 │ git_ops.py      the engine room:                           │
@@ -236,7 +236,7 @@ Just transport. Instantiates `FastMCP`, iterates `tools.TOOLS`,
 registers each function. `main()` is a one-liner. This file almost
 never changes.
 
-### `tools.py` (the 15 tools)
+### `tools.py` (the 17 tools)
 
 Each tool is a plain `async def`. The `Annotated[..., Field(description=...)]`
 signatures are read by FastMCP to generate the JSON schemas clients see.
