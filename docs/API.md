@@ -133,8 +133,8 @@ ceiling.
 
 Parse a LaTeX file and list its `\part` / `\chapter` / `\section` /
 `\subsection` / `\subsubsection` / `\paragraph` / `\subparagraph` entries
-(starred variants and `[short titles]` supported; commented-out headings
-are skipped).
+(starred variants and `[short titles]` supported; headings in
+comments and code listings are skipped).
 
 Returns: type, title, and a 100-char preview of each section's body.
 

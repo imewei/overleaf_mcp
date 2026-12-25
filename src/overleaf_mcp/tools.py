@@ -36,6 +36,7 @@ from .git_ops import (
     _LAST_PULL,
     StaleRepoWarning,
     _lock_for,
+    _open_repo,
     _pull_cache_key,
     _redact_url,
     _RETRY_DELAY_RANGE,
@@ -44,6 +45,7 @@ from .git_ops import (
     acquire_project,
     ensure_repo,
     get_repo_path,
+    refresh_repo,
     validate_path,
 )
 from .latex import get_section_by_title, parse_sections
@@ -777,12 +779,18 @@ async def edit_files(
         if dry_run:
             return ctx.wrap(f"Dry run: would apply {summary}\nNo changes were written.")
 
-        for path, content in contents.items():
-            _write(path, content)
-
-        ctx.repo.index.add(files)
+        originals = {path: path.read_bytes() for path in contents}
         msg = commit_message or f"Edit {', '.join(files)}"
-        await _run_blocking(ctx.repo.index.commit, msg)
+        try:
+            for path, content in contents.items():
+                _write(path, content)
+            ctx.repo.index.add(files)
+            await _run_blocking(ctx.repo.index.commit, msg)
+        except Exception:
+            for path, original in originals.items():
+                path.write_bytes(original)
+            ctx.repo.git.reset("--quiet", "--", *files)
+            raise
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
@@ -939,7 +947,11 @@ async def sync_project(
 
         # is_dirty() is safe here because we hold the lock — no other tool
         # can be mid-commit against this working tree.
-        if Repo(repo_path).is_dirty():
+        try:
+            dirty = _open_repo(repo_path).is_dirty()
+        except StaleRepoWarning as w:
+            return f"Error syncing: {w}"
+        if dirty:
             return "Warning: Local changes exist. Commit or discard them before syncing."
 
     # Refresh path: up to two attempts. Each attempt runs under the writer
@@ -952,7 +964,7 @@ async def sync_project(
         advised. StaleRepoWarning / GitCommandError propagate out."""
         async with rwlock.exclusive():
             try:
-                await _run_blocking(ensure_repo, project, force_pull=True, _retry_sync=False)
+                await refresh_repo(project, force_pull=True)
                 return True, None
             except _TransientPullError as te:
                 return False, _redact_url(str(te).strip())

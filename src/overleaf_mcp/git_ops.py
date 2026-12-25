@@ -27,7 +27,7 @@ import random
 import re
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -130,6 +130,14 @@ class _TransientPullError(Exception):
     so ``acquire_project`` can orchestrate the retry with an *async* sleep
     outside the writer lock, rather than letting a ``time.sleep`` inside
     the worker thread hold the exclusive lock against every concurrent tool.
+    """
+
+
+class _DivergedError(Exception):
+    """Internal signal: Overleaf and the clone both have new commits.
+
+    Raised instead of replaying on the spot, because a pull that times out keeps
+    running after the lock is released. See :func:`refresh_repo`.
     """
 
 
@@ -362,31 +370,64 @@ def validate_path(base_path: Path, target_path: str) -> Path:
     # lower(): '.GIT' is the same directory on macOS and Windows.
     if ".git" in (part.lower() for part in resolved.relative_to(base).parts):
         raise ValueError(f"Path '{target_path}' is inside Git metadata")
+    # macOS and Windows also open 'Main.tex' as 'main.tex'; Git and Overleaf don't.
+    current = base
+    for part in Path(os.path.relpath(base / target_path, base)).parts:
+        if part != ".." and (current / part).exists():
+            names = os.listdir(current)
+            if part not in names:
+                similar = [n for n in names if n.lower() == part.lower()]
+                hint = (
+                    f"did you mean '{similar[0]}'?" if similar else "use the name from list_files"
+                )
+                raise ValueError(f"Path '{target_path}' not found; {hint}")
+        current /= part
     return resolved
 
 
+def _open_repo(repo_path: Path) -> Repo:
+    """Open a clone for refreshing. Callers must hold the exclusive lock.
+
+    A server killed during :func:`_replay_unpushed` leaves the rebase unfinished
+    and HEAD detached, which would make every later pull fail.
+    """
+    repo = Repo(repo_path)
+    if any((repo_path / ".git" / d).exists() for d in ("rebase-merge", "rebase-apply")):
+        logger.warning("aborting an interrupted replay in %s", repo_path.name)
+        try:
+            repo.git.rebase("--abort")
+        except GitCommandError as e:
+            raise StaleRepoWarning(_redact_url(str(e).strip())) from e
+    return repo
+
+
 def _pull(repo: Repo) -> None:
-    """Pull, replaying unpushed commits if Overleaf has changed since they were made.
+    """Fast-forward to Overleaf, or raise :class:`_DivergedError` if that can't be done."""
+    try:
+        # Explicit, so the user's pull.* settings can't start a merge here.
+        repo.remotes.origin.pull(ff_only=True)
+    except GitCommandError as e:
+        if "Not possible to fast-forward" in str(e):
+            raise _DivergedError from e
+        raise
+
+
+def _replay_unpushed(project: ProjectConfig) -> Repo:
+    """Put unpushed commits on top of what the last pull fetched.
 
     Commits stay unpushed after ``push=False`` or a failed push. Once Overleaf
     also moves on, a plain pull fails, and so does every pull and push after it.
     If the replay conflicts, the commits are kept on a branch instead.
     """
-    try:
-        # Explicit, so the user's pull.* settings can't start a merge here.
-        repo.remotes.origin.pull(ff_only=True)
-        return
-    except GitCommandError as e:
-        if "Not possible to fast-forward" not in str(e):
-            raise
-
+    repo = Repo(get_repo_path(project.project_id))
     try:
         repo.git.rebase("--no-gpg-sign", "@{upstream}")  # signing could prompt and hang
     except GitCommandError as e:
-        try:
+        conflicted = repo.git.diff("--name-only", "--diff-filter=U")
+        with suppress(GitCommandError):  # it never started, e.g. uncommitted changes
             repo.git.rebase("--abort")
-        except GitCommandError:
-            raise e from None  # never started, e.g. uncommitted changes in the way
+        if not conflicted:
+            raise StaleRepoWarning(_redact_url(str(e).strip())) from e
         branch = f"overleaf-mcp-unpushed-{repo.head.commit.hexsha[:8]}"
         repo.git.branch("--force", branch)
         repo.git.reset("--keep", "@{upstream}")
@@ -395,6 +436,8 @@ def _pull(repo: Repo) -> None:
             f"now matches Overleaf; those commits are NOT on it, but are kept on local branch "
             f"'{branch}' (see get_diff from_ref='HEAD' to_ref='{branch}')"
         ) from None
+    _LAST_PULL[_pull_cache_key(project)] = time.monotonic()
+    return repo
 
 
 def ensure_repo(
@@ -412,6 +455,8 @@ def ensure_repo(
     * Pull failures on an existing clone are raised as ``StaleRepoWarning``
       (permanent) or :class:`_TransientPullError` (one retry advised) —
       caller decides whether to serve stale data with a warning or abort.
+    * Unpushed commits plus new ones on Overleaf raise :class:`_DivergedError`,
+      which :func:`refresh_repo` handles.
 
     The ``_retry_sync`` kwarg controls whether the one-shot transient retry
     runs inline (default, ``time.sleep`` in the same thread) or is deferred
@@ -451,7 +496,7 @@ def ensure_repo(
         _LAST_PULL[cache_key] = time.monotonic()
         return repo
 
-    repo = Repo(repo_path)
+    repo = _open_repo(repo_path)
     # Belt-and-braces for clones predating this change: stamp on every open.
     # Idempotent fast path returns immediately if user.name is already set.
     config_git_user(repo)
@@ -521,6 +566,18 @@ def ensure_repo(
         logger.warning("pull failed for %s: %s", project.project_id, redacted_msg)
         raise StaleRepoWarning(redacted_msg) from e
     return repo
+
+
+async def refresh_repo(project: ProjectConfig, *, force_pull: bool) -> Repo:
+    """Run :func:`ensure_repo`, then replay unpushed commits if it finds a divergence.
+
+    The replay is local and gets no timeout: a timed-out thread is abandoned, not
+    stopped, and would go on changing the clone after the lock is released.
+    """
+    try:
+        return await _run_blocking(ensure_repo, project, force_pull=force_pull, _retry_sync=False)
+    except _DivergedError:
+        return await asyncio.to_thread(_replay_unpushed, project)
 
 
 async def _run_blocking(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
@@ -625,7 +682,7 @@ async def _refresh_once(
     unhandled exception.
     """
     try:
-        repo = await _run_blocking(ensure_repo, project, force_pull=force_pull, _retry_sync=False)
+        repo = await refresh_repo(project, force_pull=force_pull)
         return repo, [], False, None
     except _TransientPullError as te:
         return None, [], False, str(te).strip()
