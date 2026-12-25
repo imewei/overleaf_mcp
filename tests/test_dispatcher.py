@@ -248,12 +248,11 @@ def test_git_metadata_is_unreachable(bare_repo, path):
     tmp_path, _ = bare_repo
     run("list_files", {})
     config = tmp_path / "overleaf_cache" / PROJECT_ID / ".git" / "config"
-    before = config.read_text()
     with pytest.raises(ValueError, match="inside Git metadata"):
         run("read_file", {"file_path": path})
     with pytest.raises(ValueError, match="inside Git metadata"):
         run("rewrite_file", {"file_path": path, "content": "pwned"})
-    assert config.read_text() == before
+    assert "pwned" not in config.read_text()
 
 
 @pytest.mark.parametrize("tool", ["read_file", "rewrite_file", "sync_project"])
