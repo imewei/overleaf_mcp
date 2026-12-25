@@ -28,13 +28,15 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from git import GitCommandError, Repo
+from git import GitCommandError, PushInfo, Repo
 from pydantic import Field
 
-from .config import load_config, resolve_project
+from .config import ProjectConfig, load_config, resolve_project
 from .git_ops import (
+    _LAST_PULL,
     StaleRepoWarning,
     _lock_for,
+    _pull_cache_key,
     _redact_url,
     _RETRY_DELAY_RANGE,
     _run_blocking,
@@ -69,14 +71,30 @@ def _decode_msg(msg: str | bytes) -> str:
     return msg if isinstance(msg, str) else msg.decode("utf-8", errors="replace")
 
 
-async def _push(repo: Repo) -> str | None:
-    """Push to Overleaf. Returns an error message, or None on success.
+async def _push(repo: Repo, project: ProjectConfig) -> str | None:
+    """Push the commit just made. Returns an error message, or None on success.
 
     GitPython's ``push()`` stores a rejection on its result instead of
     raising, so an unchecked push reports success while the edit is lost.
+
+    A rejected commit is undone: left in place, it diverges from Overleaf and
+    every later pull and push fails. If Overleaf was unreachable it is kept.
     """
     try:
-        await _run_blocking(lambda: repo.remotes.origin.push().raise_if_error())
+        result = await _run_blocking(repo.remotes.origin.push)
+        rejected = [i for i in result if i.flags & (PushInfo.REJECTED | PushInfo.REMOTE_REJECTED)]
+        if rejected:
+            # reset --keep spares uncommitted work but trusts the index's file
+            # stats, which GitPython leaves blank; status refreshes them.
+            await _run_blocking(repo.git.status)
+            await _run_blocking(repo.git.reset, "--keep", "HEAD~1")
+            _LAST_PULL.pop(_pull_cache_key(project), None)  # next read must refresh
+            return (
+                "Error: Overleaf rejected the push, so the change was NOT saved and the "
+                "local commit was undone. The project probably changed on Overleaf: read "
+                f"the file again, then retry. {_redact_url(rejected[0].summary.strip())}"
+            )
+        result.raise_if_error()
     except GitCommandError as e:
         return (
             "Error: committed locally, but the push to Overleaf failed. The change is "
@@ -217,7 +235,7 @@ async def create_file(
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push and (error := await _push(ctx.repo)):
+        if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Created{' and pushed' if push else ''} '{file_path}'")
@@ -697,7 +715,7 @@ async def edit_file(
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push and (error := await _push(ctx.repo)):
+        if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Edited{' and pushed' if push else ''} '{file_path}'")
@@ -741,7 +759,7 @@ async def rewrite_file(
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push and (error := await _push(ctx.repo)):
+        if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Rewrote{' and pushed' if push else ''} '{file_path}'")
@@ -813,7 +831,7 @@ async def update_section(
 
         ctx.repo.index.add([file_path])
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push and (error := await _push(ctx.repo)):
+        if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Updated section '{section_title}'{' and pushed' if push else ''}")
@@ -944,7 +962,7 @@ async def delete_file(
         ctx.repo.index.remove([file_path])
         target_path.unlink()
         await _run_blocking(ctx.repo.index.commit, msg)
-        if push and (error := await _push(ctx.repo)):
+        if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Deleted{' and pushed' if push else ''} '{file_path}'")

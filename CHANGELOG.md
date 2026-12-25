@@ -23,6 +23,8 @@ follows [SemVer](https://semver.org/).
 
 - **Rejected pushes were reported as success.** All five write tools now
   return an error saying the change is not on Overleaf.
+- **A push that collided with an edit on Overleaf blocked all later writes.**
+  The rejected commit is now undone, so the edit can be retried.
 - `list_files` and `status_summary` reported no files when the cache path
   contained a dot directory, as the MCPB bundle's default does.
 

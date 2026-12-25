@@ -30,9 +30,11 @@ Read tools under the same project run **concurrently** (shared lock).
 Write tools take the writer lock — one writer at a time per project,
 across the whole process.
 
-A write whose push is rejected returns `Error: committed locally, but the
-push to Overleaf failed…`. The commit stays in the local
-clone and goes up with the next successful push.
+If Overleaf rejects a push (usually because someone edited the project at
+the same moment), the write returns `Error: Overleaf rejected the push…` and
+its local commit is undone. Read the file again, then retry. If Overleaf is
+unreachable, the write returns `Error: committed locally…`; the commit is
+kept and goes up with the next successful push.
 
 ### Response envelope
 

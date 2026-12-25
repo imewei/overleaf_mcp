@@ -29,7 +29,7 @@ import pytest
 from git import Repo
 
 from overleaf_mcp import config as config_mod
-from overleaf_mcp import git_ops
+from overleaf_mcp import git_ops, tools
 from overleaf_mcp.tools import execute_tool
 
 
@@ -314,18 +314,74 @@ def test_files_listed_when_cache_is_under_a_dot_directory(bare_repo, monkeypatch
         ("delete_file", {"file_path": "refs.bib"}),
     ],
 )
-def test_rejected_push_is_reported(bare_repo, tool, args):
+def test_rejected_push_is_reported_and_undone(bare_repo, tool, args):
     """GitPython does not raise on a rejected push; the tool must still say so."""
-    _, bare = bare_repo
+    tmp_path, bare = bare_repo
     head = bare.head.commit.hexsha
     hook = Path(bare.git_dir) / "hooks" / "pre-receive"
     hook.parent.mkdir(exist_ok=True)
     hook.write_text("#!/bin/sh\nexit 1\n")
     hook.chmod(0o755)
     result = run(tool, args)
-    assert result.startswith("Error: committed locally")
+    assert result.startswith("Error: Overleaf rejected the push")
     assert "and pushed" not in result
     assert bare.head.commit.hexsha == head
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    assert clone.head.commit.hexsha == head
+    assert not clone.is_dirty(untracked_files=True)
+
+
+def _before_push(monkeypatch, action):
+    """Run *action* once, between the tool's commit and its push."""
+    real_push, pending = tools._push, [action]
+
+    async def push(*args):
+        if pending:
+            pending.pop()()
+        return await real_push(*args)
+
+    monkeypatch.setattr(tools, "_push", push)
+
+
+def test_colliding_edit_can_be_retried(bare_repo, monkeypatch):
+    """Someone edits on Overleaf between our pull and push."""
+    tmp_path, bare = bare_repo
+    clone = tmp_path / "overleaf_cache" / PROJECT_ID
+    run("list_files", {})
+    (clone / "refs.bib").write_text("uncommitted local work")
+
+    def web_edit():
+        seed = Repo(tmp_path / "_seed")
+        (tmp_path / "_seed" / "web.tex").write_text("from the web editor")
+        seed.index.add(["web.tex"])
+        seed.index.commit("web edit")
+        seed.remotes.origin.push().raise_if_error()
+
+    _before_push(monkeypatch, web_edit)
+    edit = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+    assert run("edit_file", edit).startswith("Error: Overleaf rejected the push")
+    assert "Hello" in (clone / "main.tex").read_text()
+    assert (clone / "refs.bib").read_text() == "uncommitted local work"
+    # The next read must refresh even though the last pull is within the TTL.
+    assert "from the web editor" in run("read_file", {"file_path": "web.tex"})
+    assert "Edited and pushed" in run("edit_file", edit)
+    assert [c.message for c in bare.iter_commits()] == [
+        "Edit main.tex",
+        "web edit",
+        "initial commit",
+    ]
+
+
+def test_unreachable_overleaf_keeps_commit_for_next_push(bare_repo, monkeypatch):
+    """Nobody refused the edit, so it must not be thrown away."""
+    tmp_path, bare = bare_repo
+    remote, away = tmp_path / PROJECT_ID, tmp_path / "away"
+    _before_push(monkeypatch, lambda: remote.rename(away))
+    result = run("create_file", {"file_path": "a.tex", "content": "A"})
+    assert result.startswith("Error: committed locally")
+    away.rename(remote)
+    assert "Created and pushed" in run("create_file", {"file_path": "b.tex", "content": "B"})
+    assert {"a.tex", "b.tex"} <= {b.path for b in bare.head.commit.tree}
 
 
 def test_get_sections_finds_sections(bare_repo):
