@@ -133,7 +133,8 @@ ceiling.
 
 Parse a LaTeX file and list its `\part` / `\chapter` / `\section` /
 `\subsection` / `\subsubsection` / `\paragraph` / `\subparagraph` entries
-(starred variants supported).
+(starred variants and `[short titles]` supported; commented-out headings
+are skipped).
 
 Returns: type, title, and a 100-char preview of each section's body.
 
@@ -225,7 +226,8 @@ changes — smaller diffs, easier human review.
 ### `update_section`
 
 Replace the body of a LaTeX section by its title. The header itself is
-preserved; only the content between this section and the next is rewritten.
+preserved; only the content up to the next heading of any level (including a
+subsection) or `\end{document}` is rewritten.
 
 ---
 

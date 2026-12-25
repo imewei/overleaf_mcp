@@ -22,7 +22,6 @@ import base64
 import logging
 import os
 import random
-import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Annotated, Any
@@ -806,15 +805,8 @@ async def update_section(
             available = ", ".join(f"'{s['title']}'" for s in sections)
             return ctx.wrap(f"Section '{section_title}' not found. Available sections: {available}")
 
-        header_match = re.search(
-            rf"\\{section['type']}\*?\{{{re.escape(section['title'])}\}}",
-            content,
-        )
-        if not header_match:
-            return ctx.wrap(f"Could not locate section header for '{section_title}'")
-
         if dry_run:
-            old_len = section["end_pos"] - header_match.end()
+            old_len = section["end_pos"] - section["body_pos"]
             return ctx.wrap(
                 f"Dry run: would update section '{section_title}' in '{file_path}'\n"
                 f"Old section body: {old_len} chars\n"
@@ -822,10 +814,9 @@ async def update_section(
                 f"No changes were written."
             )
 
-        header_end = header_match.end()
-        new_file_content = (
-            content[:header_end] + "\n" + new_content.strip() + "\n" + content[section["end_pos"] :]
-        )
+        header = content[: section["body_pos"]]
+        rest = content[section["end_pos"] :]
+        new_file_content = f"{header}\n{new_content.strip()}\n{rest}"
 
         _write(target_path, new_file_content)
 

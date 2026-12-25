@@ -10,12 +10,37 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Matches \part, \chapter, \section, \subsection, \subsubsection, \paragraph,
-# \subparagraph — with or without the starred (unnumbered) variant.
-SECTION_PATTERN = re.compile(
-    r"\\(part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\{([^}]+)\}",
-    re.MULTILINE,
+# Finds \part ... \subparagraph, starred or not, up to the "[" or "{" that follows,
+# and \end{document}. Escapes (\\, \%) and comments match first, without a named
+# group, so a heading inside a comment is never found.
+_TOKEN_PATTERN = re.compile(
+    r"\\[\\%]|%[^\n]*"
+    r"|(?P<end>\\end\{document\})"
+    r"|\\(?P<type>part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*(?=[\[{])"
 )
+_GROUP_PATTERN = re.compile(r"\\.|[{}\]]|\n[ \t]*\n", re.DOTALL)
+
+
+def _group_end(content: str, start: int) -> int:
+    """Return the index of the bracket closing the ``{`` or ``[`` at *start*.
+
+    If it is never closed, return the end of the line, so that a half-typed
+    heading still separates its neighbours.
+    """
+    close = "]" if content[start] == "[" else "}"
+    depth = 0
+    for match in _GROUP_PATTERN.finditer(content, start + 1):
+        found = match.group()
+        if depth == 0 and found == close:
+            return match.start()
+        if found == "{":
+            depth += 1
+        elif found == "}":
+            depth -= 1
+        if depth < 0 or found[0] == "\n":  # LaTeX forbids a blank line in a title
+            break
+    line_end = content.find("\n", start)
+    return len(content) if line_end == -1 else line_end
 
 
 def parse_sections(content: str) -> list[dict[str, Any]]:
@@ -23,32 +48,42 @@ def parse_sections(content: str) -> list[dict[str, Any]]:
 
     Each section dict has: ``type`` (e.g. "section"), ``title``, ``preview``
     (first 200 chars of the body), ``start_pos`` (offset of the section
-    header), ``end_pos`` (offset where the next section begins, or end of
-    content for the last section).
+    header), ``body_pos`` (offset just after the header), ``end_pos`` (offset
+    of the next section, ``\\end{document}``, or the end of content).
     """
-    sections = []
-    matches = list(SECTION_PATTERN.finditer(content))
+    sections: list[dict[str, Any]] = []
+    end = len(content)
 
-    for i, match in enumerate(matches):
-        section_type = match.group(1)
-        title = match.group(2)
-        start_pos = match.end()
-
-        # Find the end position (start of next section or end of content)
-        end_pos = matches[i + 1].start() if i + 1 < len(matches) else len(content)
-
-        section_content = content[start_pos:end_pos].strip()
-        preview = section_content[:200] + "..." if len(section_content) > 200 else section_content
-
+    for match in _TOKEN_PATTERN.finditer(content):
+        if match["end"]:
+            end = match.start()
+            break
+        if not match["type"]:
+            continue
+        title_start = match.end()
+        if content[title_start] == "[":  # \section[short title]{title}
+            title_start = _group_end(content, title_start) + 1
+            while content[title_start : title_start + 1].isspace():
+                title_start += 1
+            if content[title_start : title_start + 1] != "{":
+                continue
+        title_end = _group_end(content, title_start)
         sections.append(
             {
-                "type": section_type,
-                "title": title,
-                "preview": preview,
+                "type": match["type"],
+                "title": content[title_start + 1 : title_end],
                 "start_pos": match.start(),
-                "end_pos": end_pos,
+                "body_pos": title_end + 1,
             }
         )
+
+    for section in reversed(sections):
+        section["end_pos"] = end
+        # An unclosed title can run into the next section; never overlap it.
+        section["body_pos"] = min(section["body_pos"], end)
+        body = content[section["body_pos"] : end].strip()
+        section["preview"] = body[:200] + "..." if len(body) > 200 else body
+        end = section["start_pos"]
 
     return sections
 

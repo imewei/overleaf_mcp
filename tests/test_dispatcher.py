@@ -663,6 +663,75 @@ def test_update_section_rejects_missing(bare_repo):
     assert "not found" in result
 
 
+@pytest.mark.parametrize(
+    ("before", "title", "after"),
+    [
+        pytest.param(
+            "\\section{The \\textbf{big} \\emph{\\textbf{x}}}\nold\n\\section{Next}\nn\n",
+            "The \\textbf{big} \\emph{\\textbf{x}}",
+            "\\section{The \\textbf{big} \\emph{\\textbf{x}}}\nNEW\n\\section{Next}\nn\n",
+            id="nested-braces",
+        ),
+        pytest.param(
+            "\\section{Set \\{a\\}}\nold\n\\section{Next}\nn\n",
+            "Set \\{a\\}",
+            "\\section{Set \\{a\\}}\nNEW\n\\section{Next}\nn\n",
+            id="escaped-braces",
+        ),
+        pytest.param(
+            "\\section[S{]}]{Long}\nold\n\\section{Next}\nn\n",
+            "Long",
+            "\\section[S{]}]{Long}\nNEW\n\\section{Next}\nn\n",
+            id="short-title",
+        ),
+        pytest.param(
+            "\\section{A}\nold\n\\section*[S]{Long}\nkeep\n",
+            "A",
+            "\\section{A}\nNEW\n\\section*[S]{Long}\nkeep\n",
+            id="short-title-neighbour-is-kept",
+        ),
+        pytest.param(
+            "% \\section{A}\n5\\% \\\\\\section{A}\nold\n\\section{B}\nn\n",
+            "A",
+            "% \\section{A}\n5\\% \\\\\\section{A}\nNEW\n\\section{B}\nn\n",
+            id="commented-out-heading",
+        ),
+        pytest.param(
+            "\\section{A}\nold\n\\end{document}\n",
+            "A",
+            "\\section{A}\nNEW\n\\end{document}\n",
+            id="last-section-keeps-end-document",
+        ),
+        pytest.param(
+            "\\section{A}\nold\n\\section{Unclosed\nkeep\n\\section{B}\nn\n",
+            "A",
+            "\\section{A}\nNEW\n\\section{Unclosed\nkeep\n\\section{B}\nn\n",
+            id="unclosed-neighbour-is-kept",
+        ),
+        pytest.param(
+            "\\section{A}\nold\n\\section{Open\n\\section{B}\nn\n}\n",
+            "A",
+            "\\section{A}\nNEW\n\\section{Open\n\\section{B}\nn\n}\n",
+            id="unclosed-neighbour-closed-later",
+        ),
+        pytest.param(
+            "\\section{A}\na\n\\subsection{A}\nb\n\\section{B}\n\\sectionmark{x}\nold\n",
+            "B",
+            "\\section{A}\na\n\\subsection{A}\nb\n\\section{B}\nNEW\n",
+            id="sectionmark-is-not-a-heading",
+        ),
+    ],
+)
+def test_update_section_changes_only_the_body(bare_repo, before, title, after):
+    """Everything outside the section's body must reach Overleaf unchanged."""
+    _, bare = bare_repo
+    run("rewrite_file", {"file_path": "main.tex", "content": before})
+    args = {"file_path": "main.tex", "section_title": title}
+    assert "old" in run("get_section_content", args)
+    assert "and pushed" in run("update_section", {**args, "new_content": "NEW"})
+    assert bare.git.show("HEAD:main.tex", strip_newline_in_stdout=False) == after
+
+
 def test_sync_project_refreshes(bare_repo):
     # First call clones (no local copy yet); second call on the now-existing
     # clone is the "Synced" path we want to verify.

@@ -33,6 +33,10 @@ follows [SemVer](https://semver.org/).
   and push fail. Unpushed commits are now replayed on top. If they conflict,
   they are kept on a local `overleaf-mcp-unpushed-*` branch, and the response
   says so.
+- **`update_section` could break or delete LaTeX.** Updating the last section
+  removed `\end{document}`; a title with nested braces lost its closing brace;
+  and `\section[short]{title}` was not seen as a section, so updating the one
+  before it erased it. Commented-out headings are no longer listed.
 - `list_files` and `status_summary` reported no files when the cache path
   contained a dot directory, as the MCPB bundle's default does.
 
