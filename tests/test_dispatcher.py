@@ -23,10 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
-from git import Git, Repo
+from git import Git, GitCommandError, IndexFile, Remote, Repo
 
 from overleaf_mcp import config as config_mod
 from overleaf_mcp import git_ops, tools
@@ -454,6 +456,108 @@ def test_uncommitted_work_survives_divergence(bare_repo):
     assert Repo(clone_path).git.show("HEAD:main.tex") == "mine"
 
 
+def _diverge(tmp_path: Path, remote_file: str) -> Repo:
+    """Leave an unpushed edit of main.tex, and edit *remote_file* on Overleaf."""
+    run("rewrite_file", {"file_path": "main.tex", "content": "mine\n", "push": False})
+    _collaborator_edits(tmp_path, remote_file, "theirs\n")
+    git_ops._LAST_PULL.clear()
+    return Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+
+
+def test_timed_out_pull_leaves_unpushed_commits_alone(bare_repo, monkeypatch):
+    """The abandoned pull finishes after the lock is released; it must not replay."""
+    tmp_path, _ = bare_repo
+    clone = _diverge(tmp_path, "main.tex")
+    mine = clone.head.commit.hexsha
+    real_pull, finished = Remote.pull, threading.Event()
+
+    def slow_pull(self, *args, **kwargs):
+        time.sleep(0.6)
+        try:
+            return real_pull(self, *args, **kwargs)
+        finally:
+            finished.set()
+
+    async def read_then_wait() -> str:
+        result = await execute_tool("read_file", {"file_path": "main.tex"})
+        await asyncio.to_thread(finished.wait, 10)
+        await asyncio.sleep(0.5)  # time for a replay to start, if there is one
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Remote, "pull", slow_pull)
+        patched.setenv("OVERLEAF_GIT_TIMEOUT", "0.2")
+        assert "timed out" in asyncio.run(read_then_wait())
+    assert finished.is_set()
+    assert clone.head.commit.hexsha == mine
+    assert len(clone.heads) == 1
+
+    # The next call replays under the lock, and says what it did.
+    assert "overleaf-mcp-unpushed-" in run("read_file", {"file_path": "main.tex"})
+
+
+def test_failed_replay_without_conflict_keeps_commits(bare_repo):
+    tmp_path, bare = bare_repo
+    clone = _diverge(tmp_path, "refs.bib")
+    hook = Path(clone.git_dir) / "hooks" / "prepare-commit-msg"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho hook-says-no >&2\nexit 1\n")
+    hook.chmod(0o755)
+
+    result = run("read_file", {"file_path": "main.tex"})
+    assert "mine" in result
+    assert "unpushed local commits conflict" not in result
+    assert "could not refresh" in result
+    assert len(clone.heads) == 1
+
+    hook.unlink()
+    assert run("push_pending", {}).startswith("Pushed 1 commit(s):")
+    assert bare.git.show("HEAD:main.tex") == "mine"
+
+
+@pytest.mark.parametrize("tool", ["push_pending", "sync_project"])
+def test_interrupted_replay_is_recovered(bare_repo, tool):
+    """A server killed mid-rebase leaves a detached HEAD that every pull fails on."""
+    tmp_path, _ = bare_repo
+    clone = _diverge(tmp_path, "main.tex")
+    clone.remotes.origin.fetch()
+    with pytest.raises(GitCommandError):
+        clone.git.rebase("@{upstream}")
+    assert clone.head.is_detached
+
+    assert "overleaf-mcp-unpushed-" in run(tool, {})
+    assert not clone.head.is_detached
+    assert "Synced project" in run("sync_project", {})
+
+
+def test_damaged_replay_state_still_serves_the_snapshot(bare_repo):
+    """If the interrupted rebase can't even be aborted, reads must keep working."""
+    tmp_path, _ = bare_repo
+    clone = _diverge(tmp_path, "main.tex")
+    (Path(clone.git_dir) / "rebase-merge").mkdir()
+
+    result = run("read_file", {"file_path": "main.tex"})
+    assert "mine" in result
+    assert "could not refresh" in result
+    assert run("sync_project", {}).startswith("Error syncing:")
+
+
+@pytest.mark.parametrize("spelling", ["Main.tex", "./MAIN.tex"])
+def test_wrong_letter_case_is_refused(bare_repo, spelling):
+    """macOS and Windows open it anyway, and Git would then track a second file."""
+    tmp_path, bare = bare_repo
+    run("list_files", {})
+    if not (tmp_path / "overleaf_cache" / PROJECT_ID / "MAIN.TEX").exists():
+        pytest.skip("case-sensitive file system")
+    edits = [_edit("main.tex", "Hello", "Bye"), _edit(spelling, "We did", "They did")]
+    with pytest.raises(ValueError, match="'main.tex'"):
+        run("edit_files", {"edits": edits})
+    with pytest.raises(ValueError, match="'main.tex'"):
+        run("rewrite_file", {"file_path": spelling, "content": "x"})
+    assert not Repo(tmp_path / "overleaf_cache" / PROJECT_ID).is_dirty()
+    assert len(list(bare.iter_commits())) == 1
+
+
 def test_token_is_sent_on_first_request():
     """Without this, git spends an extra round trip on a 401 per pull and push."""
     url = "https://git:tok@git.overleaf.com/abc"
@@ -711,6 +815,36 @@ def test_edit_files_writes_nothing_if_one_edit_fails(bare_repo, bad, problem):
     assert len(list(bare.iter_commits())) == 1
 
 
+@pytest.mark.parametrize("failing", ["write", "commit"])
+def test_edit_files_restores_files_when_saving_fails(bare_repo, monkeypatch, failing):
+    tmp_path, _ = bare_repo
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    run("list_files", {})
+    before = (clone_path / "main.tex").read_bytes()
+    real_write = tools._write
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    def write(path: Path, content: str) -> None:
+        if path.name == "refs.bib":
+            path.write_text("half")
+            fail()
+        real_write(path, content)
+
+    edits = [_edit("main.tex", "Hello", "Bye"), _edit("refs.bib", "Foo", "Baz")]
+    with monkeypatch.context() as patched:
+        if failing == "write":
+            patched.setattr(tools, "_write", write)
+        else:
+            patched.setattr(IndexFile, "commit", fail)
+        with pytest.raises(OSError, match="disk full"):
+            run("edit_files", {"edits": edits})
+    assert (clone_path / "main.tex").read_bytes() == before
+    assert Repo(clone_path).git.status("--porcelain") == ""
+    assert run("edit_files", {"edits": edits}).startswith("Applied and pushed")
+
+
 def test_edit_files_dry_run(bare_repo):
     tmp_path, bare = bare_repo
     args = {"edits": [_edit("main.tex", "Hello", "Bye")], "dry_run": True}
@@ -806,6 +940,30 @@ def test_push_pending_keeps_commits_when_rejected(bare_repo):
             "B",
             "\\section{A}\na\n\\subsection{A}\nb\n\\section{B}\nNEW\n",
             id="sectionmark-is-not-a-heading",
+        ),
+        pytest.param(
+            "\\paragraph{A} old \\url{https://x.org/a%20b}. \\paragraph{B} keep\n",
+            "A",
+            "\\paragraph{A}\nNEW\n\\paragraph{B} keep\n",
+            id="percent-in-url",
+        ),
+        pytest.param(
+            "\\paragraph{A} old \\href{https://x.org/{a}%20b}{t}. \\paragraph{B} keep\n",
+            "A",
+            "\\paragraph{A}\nNEW\n\\paragraph{B} keep\n",
+            id="percent-in-href",
+        ),
+        pytest.param(
+            "\\paragraph{A} old \\verb|50%| and \\verb*+%+. \\paragraph{B} keep\n",
+            "A",
+            "\\paragraph{A}\nNEW\n\\paragraph{B} keep\n",
+            id="percent-in-verb",
+        ),
+        pytest.param(
+            "\\section{A}\n\\begin{lstlisting}[language=TeX]\n\\section{Fake}\n\\end{document}\n\\end{lstlisting}\n\\verb|\\end{document}|\n\\section{B}\nold\n\\end{document}\n",
+            "B",
+            "\\section{A}\n\\begin{lstlisting}[language=TeX]\n\\section{Fake}\n\\end{document}\n\\end{lstlisting}\n\\verb|\\end{document}|\n\\section{B}\nNEW\n\\end{document}\n",
+            id="end-document-in-a-listing",
         ),
     ],
 )

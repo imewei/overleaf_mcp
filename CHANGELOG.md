@@ -43,10 +43,13 @@ follows [SemVer](https://semver.org/).
 - **`update_section` could break or delete LaTeX.** Updating the last section
   removed `\end{document}`; a title with nested braces lost its closing brace;
   and `\section[short]{title}` was not seen as a section, so updating the one
-  before it erased it. Commented-out headings are no longer listed.
+  before it erased it. Headings in comments and code listings are no longer
+  listed.
 - `list_files` and `status_summary` reported no files when the cache path
   contained a dot directory, as the MCPB bundle's default does.
 
+- File paths must match the project's letter case. macOS and Windows opened
+  `Main.tex` as `main.tex`, and the edit then added a second file on Overleaf.
 - Files are read and written as UTF-8 with LF on every platform. Windows
   used its legacy code page and CRLF, garbling non-ASCII text.
 - `mypy` passes again with `mcp` 2.x.

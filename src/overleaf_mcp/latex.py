@@ -11,10 +11,14 @@ import re
 from typing import Any
 
 # Finds \part ... \subparagraph, starred or not, up to the "[" or "{" that follows,
-# and \end{document}. Escapes (\\, \%) and comments match first, without a named
-# group, so a heading inside a comment is never found.
+# and \end{document}. What comes first is skipped, so that nothing inside it counts:
+# escapes (\\, \%), code listings, URLs (where % is literal) and comments.
 _TOKEN_PATTERN = re.compile(
-    r"\\[\\%]|%[^\n]*"
+    r"\\[\\%]"
+    r"|\\begin\{(?P<env>verbatim\*?|Verbatim|lstlisting|minted|comment)\}(?s:.*?)\\end\{(?P=env)\}"
+    r"|\\(?:verb\*?|lstinline)(?P<quote>[^\w\s*\[{]).*?(?P=quote)"
+    r"|\\(?:url|path|nolinkurl|href)\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\}"
+    r"|%[^\n]*"
     r"|(?P<end>\\end\{document\})"
     r"|\\(?P<type>part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*(?=[\[{])"
 )
