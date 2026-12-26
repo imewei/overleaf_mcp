@@ -10,19 +10,28 @@ from __future__ import annotations
 import re
 from typing import Any
 
-# Finds \part ... \subparagraph, starred or not, up to the "[" or "{" that follows,
+# Finds \part ... \subparagraph, starred or not, up to the "[" or "{" that follows
+# (spaces, line breaks and comments may come between),
 # and \end{document}. What comes first is skipped, so that nothing inside it counts:
 # escapes (\\, \%), code listings, URLs (where % is literal) and comments.
 _TOKEN_PATTERN = re.compile(
     r"\\[\\%]"
-    r"|\\begin\{(?P<env>verbatim\*?|Verbatim|lstlisting|minted|comment)\}(?s:.*?)\\end\{(?P=env)\}"
-    r"|\\(?:verb\*?|lstinline)(?P<quote>[^\w\s*\[{]).*?(?P=quote)"
-    r"|\\(?:url|path|nolinkurl|href)\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\}"
+    r"|\\begin(?:\s|%[^\n]*\n)*\{(?P<env>verbatim\*?|[BL]?Verbatim\*?|lstlisting|minted|comment"
+    r"|filecontents\*?)\}(?s:.*?)\\end\{(?P=env)\}"
+    r"|(?P<begin>\\begin(?:\s|%[^\n]*\n)*\{document\})"
+    r"|\\verb\*?(?P<verb>[^A-Za-z\s*]).*?(?P=verb)"
+    r"|\\(?:lstinline(?:\[[^\]\n]*\])?|mintinline(?:\[[^\]\n]*\])?\{[^}\n]*\})"
+    r"(?P<quote>[^A-Za-z\s*\[{]).*?(?P=quote)"
+    r"|\\(?:url|path|nolinkurl|href|lstinline(?:\[[^\]\n]*\])?|mintinline(?:\[[^\]\n]*\])?\{[^}\n]*\})"
+    r"\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\}"
     r"|%[^\n]*"
-    r"|(?P<end>\\end\{document\})"
-    r"|\\(?P<type>part|chapter|section|subsection|subsubsection|paragraph|subparagraph)\*?\s*(?=[\[{])"
+    r"|(?P<end>\\end(?:\s|%[^\n]*\n)*\{document\})"
+    r"|\\(?P<type>part|chapter|section|subsection|subsubsection|paragraph|subparagraph)"
+    r"(?:\s|\*|%[^\n]*\n)*(?=[\[{])"
 )
-_GROUP_PATTERN = re.compile(r"\\.|[{}\]]|\n[ \t]*\n", re.DOTALL)
+DOCUMENT_START = re.compile(r"\\begin(?:\s|%[^\n]*\n)*\{document\}")
+_GAP_PATTERN = re.compile(r"(?:\s|%[^\n]*\n)*")
+_GROUP_PATTERN = re.compile(r"\\.|%[^\n]*|[{}\]]|\n[ \t]*\n", re.DOTALL)
 
 
 def _group_end(content: str, start: int) -> int:
@@ -62,13 +71,15 @@ def parse_sections(content: str) -> list[dict[str, Any]]:
         if match["end"]:
             end = match.start()
             break
+        if match["begin"]:
+            sections.clear()  # the preamble only defines commands that contain headings
         if not match["type"]:
             continue
         title_start = match.end()
         if content[title_start] == "[":  # \section[short title]{title}
             title_start = _group_end(content, title_start) + 1
-            while content[title_start : title_start + 1].isspace():
-                title_start += 1
+            if gap := _GAP_PATTERN.match(content, title_start):
+                title_start = gap.end()
             if content[title_start : title_start + 1] != "{":
                 continue
         title_end = _group_end(content, title_start)
