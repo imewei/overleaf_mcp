@@ -7,9 +7,8 @@ pipe plumbing that isn't worth ~8 LOC of transport code. Instead we:
   1. Verify that importing server registers every tool from TOOLS. This
      catches regressions like "someone added a tool to TOOLS but the
      loop was reordered and skipped it".
-  2. Verify main() delegates to mcp.run() with no arguments. This catches
-     regressions like "someone added a required arg to run() and main()
-     wasn't updated".
+  2. Verify main() delegates to mcp.run() without the startup banner.
+  3. Verify what clients see: annotations, instructions, version, errors.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ import asyncio
 import pytest
 from fastmcp import Client
 
-from overleaf_mcp import server
+from overleaf_mcp import __version__, git_ops, server
 from overleaf_mcp.tools import TOOLS
 
 
@@ -59,7 +58,7 @@ def test_text_is_sent_once_and_every_tool_is_annotated():
 
 
 def test_main_delegates_to_mcp_run(monkeypatch: pytest.MonkeyPatch):
-    """main() must call mcp.run() with no arguments.
+    """main() must call mcp.run() without the banner, which waits for PyPI.
 
     We stub mcp.run so the test doesn't actually open stdio — the point
     of the test is to verify the one-line body of main(), not to run a
@@ -68,4 +67,40 @@ def test_main_delegates_to_mcp_run(monkeypatch: pytest.MonkeyPatch):
     calls: list[tuple] = []
     monkeypatch.setattr(server.mcp, "run", lambda *a, **kw: calls.append((a, kw)))
     server.main()
-    assert calls == [((), {})], f"Expected run() called once with no args, got {calls}"
+    assert calls == [((), {"show_banner": False})]
+
+
+def test_server_introduces_itself():
+    """Claude Code cuts instructions at 4,096 characters (2,048 in older versions)."""
+    assert server.mcp.version == __version__
+    assert server.mcp.instructions and len(server.mcp.instructions) < 2048
+    named = {n for n in TOOLS if n in server.mcp.instructions}
+    assert {"edit_files", "push_pending", "list_projects"} <= named
+
+
+@pytest.mark.parametrize(
+    ("text", "is_error"),
+    [
+        ("Error: File 'a.tex' not found", True),
+        ("Error syncing: no network", True),
+        ("Error getting diff: bad ref", True),
+        ("Content of 'a.tex':\n\nError: a line of the document", False),
+        ("Edited 'a.tex'\n\n⚠ could not refresh from Overleaf: timeout", False),
+    ],
+)
+def test_error_text_is_flagged_and_unchanged(
+    monkeypatch: pytest.MonkeyPatch, text: str, is_error: bool
+):
+    async def _run():
+        async with Client(server.mcp) as client:
+            return await client.call_tool("list_projects", {}, raise_on_error=False)
+
+    async def fake_call(self, context, call_next):
+        return server.ToolResult(content=text)
+
+    # Runs inside the error middleware, in place of the tool.
+    inner = type("_Fake", (server.Middleware,), {"on_call_tool": fake_call})()
+    monkeypatch.setattr(server.mcp, "middleware", [*server.mcp.middleware, inner])
+    result = asyncio.run(_run())
+    assert (result.is_error, result.content[0].text) == (is_error, text)
+    assert text.startswith(git_ops.ERROR_PREFIXES) is is_error

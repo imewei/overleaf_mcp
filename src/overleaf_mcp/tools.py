@@ -355,8 +355,8 @@ async def read_file(
         Field(
             description=(
                 "Path to a text file within the project, e.g. 'main.tex', "
-                "'chapters/intro.tex', 'refs.bib'. Binary files return "
-                "garbled output — use list_files first if unsure."
+                "'chapters/intro.tex', 'refs.bib'. Binary files (PDF, "
+                "images) can't be read."
             )
         ),
     ],
@@ -458,7 +458,9 @@ async def get_section_content(
         if section_content is None:
             sections = parse_sections(content)
             available = ", ".join(f"'{s['title']}'" for s in sections)
-            return ctx.wrap(f"Section '{section_title}' not found. Available sections: {available}")
+            return ctx.wrap(
+                f"Error: Section '{section_title}' not found. Available sections: {available}"
+            )
 
         return ctx.wrap(f"Content of section '{section_title}':\n\n{section_content}")
 
@@ -483,7 +485,7 @@ async def list_history(
 ) -> str:
     """Show git commit history for the project."""
     project = resolve_project(project_name, git_token, project_id)
-    limit = min(limit, 200)
+    limit = max(1, min(limit, 200))  # Git reads a negative count as no limit
 
     kwargs: dict[str, Any] = {"max_count": limit}
     if file_path:
@@ -902,7 +904,9 @@ async def update_section(
 
         if section is None:
             available = ", ".join(f"'{s['title']}'" for s in sections)
-            return ctx.wrap(f"Section '{section_title}' not found. Available sections: {available}")
+            return ctx.wrap(
+                f"Error: Section '{section_title}' not found. Available sections: {available}"
+            )
 
         if dry_run:
             old_len = section["end_pos"] - section["body_pos"]
@@ -974,7 +978,7 @@ async def sync_project(
         except InvalidGitRepositoryError:
             dirty = False  # refresh_repo replaces the clone
         if dirty:
-            return "Warning: Local changes exist. Commit or discard them before syncing."
+            return "Error syncing: Local changes exist. Commit or discard them before syncing."
 
     # Refresh path: up to two attempts. Each attempt runs under the writer
     # lock; between attempts the lock is released so the backoff sleep

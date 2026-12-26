@@ -612,6 +612,7 @@ def test_list_history_respects_limit_cap(bare_repo):
     # We only have 1 commit, so just verify no error + the cap-aware message
     assert "Commit history" in result
     assert "/200)" in result  # limit was clamped to 200
+    assert "(showing 1/1)" in run("list_history", {"limit": -1})  # Git reads -1 as "all"
 
 
 def test_get_diff_no_differences(bare_repo):
@@ -1000,7 +1001,7 @@ def test_sync_project_warns_on_dirty(bare_repo):
     run("list_files", {})  # triggers clone
     (tmp_path / "overleaf_cache" / PROJECT_ID / "main.tex").write_text("dirty")
     result = run("sync_project", {})
-    assert "Local changes exist" in result
+    assert result.startswith("Error syncing: Local changes exist")
 
 
 # ---------------------------------------------------------------------------

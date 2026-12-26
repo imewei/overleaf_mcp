@@ -22,14 +22,57 @@ JSON schema boilerplate. All schemas are now derived from type hints.
 
 from __future__ import annotations
 
+import mcp.types as mt
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import ToolResult
 
+from . import __version__
+from .git_ops import ERROR_PREFIXES
 from .tools import TOOLS
+
+# Clients that load tools on demand see only this and the tool names at first.
+_INSTRUCTIONS = """\
+Read and edit Overleaf LaTeX projects (papers, theses, manuscripts) over Git: \
+list, read, create, edit and delete .tex and .bib files, view history and \
+diffs, and sync with Overleaf.
+
+- Edits are committed and pushed to Overleaf at once. push=false only commits; \
+dry_run=true only previews.
+- edit_files makes several edits in one commit and one push, much faster than \
+repeated edit_file calls.
+- get_sections and get_section_content read one part of a long document.
+- "could not refresh from Overleaf" in a reply means its content may be out of date.
+- push_pending sends commits that have not reached Overleaf.
+- list_projects gives the names that project_name accepts.
+"""
+
+
+class _FlagErrors(Middleware):
+    """Mark a tool's error text as an MCP error, so clients don't take it for success."""
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        result = await call_next(context)
+        block = result.content[0] if result.content else None
+        if isinstance(block, mt.TextContent) and block.text.startswith(ERROR_PREFIXES):
+            raise ToolError(block.text)
+        return result
+
 
 # MCP server instance. FastMCP's ``@mcp.tool`` decorator reads each
 # registered function's signature + docstring and auto-generates the
 # ``tools/list`` response that Claude and other MCP clients consume.
-mcp: FastMCP = FastMCP("overleaf-mcp")
+mcp: FastMCP = FastMCP(
+    "overleaf-mcp",
+    instructions=_INSTRUCTIONS,
+    version=__version__,
+    middleware=[_FlagErrors()],
+)
 
 # Clients use these hints to auto-approve reads and run them in parallel.
 # A tool listed in neither set is advertised as destructive (the safe default).
@@ -66,7 +109,8 @@ for _name, _fn in TOOLS.items():
 
 def main() -> None:
     """Run the MCP server on stdio."""
-    mcp.run()
+    # The banner looks for a newer FastMCP on PyPI, which can delay startup by 2 s.
+    mcp.run(show_banner=False)
 
 
 if __name__ == "__main__":
