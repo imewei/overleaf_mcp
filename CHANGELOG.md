@@ -20,6 +20,8 @@ follows [SemVer](https://semver.org/).
   uncommitted changes go to `git stash`.
 - **A pull that timed out could change files later**, while another tool was
   using them. Only the download can now time out.
+- A first download that takes longer than `OVERLEAF_GIT_TIMEOUT` goes on in the
+  background, and the error says so. Retries don't start another one.
 - A push that timed out raised an empty error. It now says that the change is
   committed, may still arrive, and must not be repeated.
 - Cancelling a call no longer releases the project while files are being saved.

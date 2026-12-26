@@ -35,11 +35,13 @@ from typing_extensions import TypedDict  # pydantic needs this one before Python
 from .config import ProjectConfig, load_config, resolve_project
 from .git_ops import (
     _LAST_PULL,
+    LocalChangesStashed,
     StaleRepoWarning,
     _open_repo,
     _pull_cache_key,
     _redact_url,
     _RETRY_DELAY_RANGE,
+    _still_cloning,
     _run_blocking,
     _TransientPullError,
     acquire_project,
@@ -136,6 +138,7 @@ def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg
     files = {path: path.relative_to(root).as_posix() for path in changes}
     originals = {path: path.read_bytes() if path.exists() else None for path in changes}
     index = repo.index
+    head = repo.head.commit.hexsha
     try:
         for path, content in changes.items():
             if content is None:
@@ -154,6 +157,7 @@ def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg
             else:
                 path.write_bytes(original)
         with suppress(GitCommandError):  # e.g. index.lock; report the first error
+            repo.git.reset("--quiet", "--soft", head)  # a post-commit hook fails after the commit
             repo.git.reset("--quiet", "--", *files.values())
         raise
 
@@ -954,6 +958,8 @@ async def sync_project(
             try:
                 await _run_blocking(ensure_repo, project, force_pull=True)
                 return f"Cloned project '{project.name}'"
+            except asyncio.TimeoutError:
+                return f"Error syncing: {_still_cloning(project.project_id)}"
             except StaleRepoWarning as w:
                 return f"Error syncing: {_redact_url(str(w))}"
             except GitCommandError as e:
@@ -973,14 +979,20 @@ async def sync_project(
     # Refresh path: up to two attempts. Each attempt runs under the writer
     # lock; between attempts the lock is released so the backoff sleep
     # doesn't block concurrent tools.
+    note = ""
+
     async def _attempt() -> tuple[bool, str | None]:
         """Single refresh attempt under exclusive. Returns
         ``(success, transient_msg)``. ``success=True`` → refresh
         completed. ``transient_msg`` non-None → transient failure, retry
         advised. StaleRepoWarning / GitCommandError propagate out."""
+        nonlocal note
         async with project_lock(project.project_id):
             try:
                 await refresh_repo(project, force_pull=True)
+                return True, None
+            except LocalChangesStashed as w:
+                note = f"\n\n⚠ {w}"
                 return True, None
             except _TransientPullError as te:
                 return False, _redact_url(str(te).strip())
@@ -992,7 +1004,7 @@ async def sync_project(
     except GitCommandError as e:
         return f"Error syncing: {_redact_url(str(e))}"
     if ok:
-        return f"Synced project '{project.name}' with Overleaf"
+        return f"Synced project '{project.name}' with Overleaf{note}"
 
     # Transient failure on first attempt — backoff outside the lock.
     # Bandit B311 rationale: jitter for retry backoff, not a security primitive.
@@ -1012,7 +1024,7 @@ async def sync_project(
     except GitCommandError as e:
         return f"Error syncing: {_redact_url(str(e))}"
     if ok:
-        return f"Synced project '{project.name}' with Overleaf"
+        return f"Synced project '{project.name}' with Overleaf{note}"
     # Both attempts transient — report the last failure. sync_project's
     # contract is hard-fail on refresh errors (no stale fallback).
     return f"Error syncing: {transient_msg2}"

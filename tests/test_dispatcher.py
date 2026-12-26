@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 import pytest
-from git import Git, GitCommandError, IndexFile, Remote, Repo
+from git import Git, GitCommandError, HookExecutionError, IndexFile, Remote, Repo
 
 from overleaf_mcp import config as config_mod
 from overleaf_mcp import git_ops, tools
@@ -1178,20 +1178,128 @@ def test_failed_clone_leaves_nothing_behind(bare_repo, monkeypatch):
         patched.setattr(git_ops.Repo, "clone_from", half_clone)
         with pytest.raises(GitCommandError):
             run("read_file", {"file_path": "main.tex"})
-    assert [p.name for p in (tmp_path / "overleaf_cache").iterdir()] == [f"{PROJECT_ID}.lock"]
+    left = [p.name for p in (tmp_path / "overleaf_cache").iterdir()]
+    assert all(name.endswith(".lock") for name in left)
     assert "Hello" in run("read_file", {"file_path": "main.tex"})
 
 
-def test_clone_that_timed_out_may_finish_first(bare_repo, monkeypatch):
-    """Its thread goes on, and can put the clone in place while a retry is cloning."""
-    real_clone = Repo.clone_from
+def test_slow_clone_is_not_started_twice(bare_repo, monkeypatch):
+    """A clone that timed out goes on. Retries must neither repeat nor delete it."""
+    tmp_path, _ = bare_repo
+    real_clone, calls = Repo.clone_from, []
+    release, finished = threading.Event(), threading.Event()
 
-    def clone_twice(url, to_path, **kwargs):
-        real_clone(url, Path(git_ops.TEMP_DIR) / PROJECT_ID, **kwargs).close()
-        return real_clone(url, to_path, **kwargs)
+    def slow_clone(url, to_path, **kwargs):
+        calls.append(to_path)
+        os.utime(to_path, (time.time() - 7200,) * 2)  # as after two hours of downloading
+        release.wait(10)
+        try:
+            return real_clone(url, to_path, **kwargs)
+        finally:
+            finished.set()
 
-    monkeypatch.setattr(git_ops.Repo, "clone_from", clone_twice)
+    async def retry_while_cloning() -> None:
+        args = {"file_path": "main.tex"}
+        for tool, tool_args in (("read_file", args), ("read_file", args), ("sync_project", {})):
+            try:
+                result = await execute_tool(tool, tool_args)
+            except asyncio.TimeoutError as e:
+                result = str(e)
+            assert "still being downloaded" in result
+        assert len(calls) == 1
+        assert Path(calls[0]).exists()
+        release.set()
+        await asyncio.to_thread(finished.wait, 10)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(git_ops.Repo, "clone_from", slow_clone)
+        patched.setenv("OVERLEAF_GIT_TIMEOUT", "0.3")
+        asyncio.run(retry_while_cloning())
     assert "Hello" in run("read_file", {"file_path": "main.tex"})
+    assert len(calls) == 1
+
+
+def test_clone_folder_of_a_killed_server_is_removed(bare_repo):
+    tmp_path, _ = bare_repo
+    leftover = tmp_path / "overleaf_cache" / f".{PROJECT_ID}-abc"
+    (leftover / ".git").mkdir(parents=True)
+    run("list_files", {})
+    assert not leftover.exists()
+
+
+def test_files_that_block_nothing_are_not_stashed(bare_repo):
+    tmp_path, _ = bare_repo
+    clone = _diverge(tmp_path, "refs.bib")
+    notes = Path(clone.working_dir) / "notes.txt"
+    notes.write_text("mine")
+    assert run("sync_project", {}).startswith("Synced")
+    assert notes.read_text() == "mine"
+    assert clone.git.stash("list") == ""
+
+
+@pytest.mark.parametrize("leftover", ["refs.bib", "né w.tex", "fig[1].tex", "folder/part.tex"])
+def test_stash_takes_only_what_is_in_the_way(bare_repo, leftover):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / leftover).parent.mkdir(exist_ok=True)
+    (clone_path / leftover).write_text("half written")
+    (clone_path / "notes.txt").write_text("mine")
+    # Overleaf adds a file where the clone has a folder, in the last case.
+    incoming = leftover.split("/")[0]
+    _collaborator_edits(tmp_path, incoming, "theirs\n")
+
+    git_ops._LAST_PULL.clear()
+    assert "git stash" in run("list_files", {})
+    assert (clone_path / incoming).read_text() == "theirs\n"
+    assert (clone_path / "notes.txt").read_text() == "mine"
+
+
+def test_refresh_that_stashed_is_not_reported_as_failed(bare_repo):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "new.tex").write_text("half created")
+    _collaborator_edits(tmp_path, "new.tex", "theirs\n")
+    result = run("sync_project", {})
+    assert result.startswith("Synced")
+    assert "git stash" in result
+
+
+def test_stash_that_does_not_help_is_put_back(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    clone = _diverge(tmp_path, "refs.bib")
+    (Path(clone.working_dir) / "notes.txt").write_text("mine")
+
+    def fail(self, *args, **kwargs):
+        raise GitCommandError("rebase", 1, b"some other problem")
+
+    monkeypatch.setattr(Git, "rebase", fail, raising=False)
+    result = run("read_file", {"file_path": "main.tex"})
+    assert "some other problem" in result
+    assert (Path(clone.working_dir) / "notes.txt").read_text() == "mine"
+    assert clone.git.stash("list") == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs an executable hook")
+def test_failing_post_commit_hook_undoes_the_commit(bare_repo):
+    """Git runs it after moving HEAD, so restoring the files alone isn't enough."""
+    tmp_path, bare = bare_repo
+    run("list_files", {})
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    before = clone.head.commit.hexsha
+    hook = Path(clone.git_dir) / "hooks" / "post-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+    with pytest.raises(HookExecutionError):
+        run("edit_file", args)
+    assert clone.head.commit.hexsha == before
+    assert clone.git.status("--porcelain") == ""
+    hook.unlink()
+    run("create_file", {"file_path": "other.tex", "content": "x"})
+    assert list(bare.head.commit.stats.files) == ["other.tex"]
 
 
 @pytest.mark.parametrize("lock", ["index.lock", "refs/remotes/origin/HEAD.lock"])
