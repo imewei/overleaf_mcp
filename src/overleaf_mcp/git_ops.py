@@ -70,6 +70,9 @@ _DEFAULT_PULL_TTL = 30.0
 _DEFAULT_GIT_TIMEOUT = 60.0
 _DEFAULT_SHALLOW_DEPTH = 1
 
+# How a tool's text starts when the call failed.
+ERROR_PREFIXES = ("Error:", "Error syncing:", "Error getting diff:")
+
 # One-shot retry on transient pull failures. The delay range is module-level
 # so tests can monkeypatch it to (0, 0) and run instantly. In production,
 # 0.5–1.5s gives the upstream a chance to recover from a hiccup without
@@ -832,14 +835,14 @@ class ToolContext:
         The JSON envelope is only appended when ``OVERLEAF_STRUCTURED=1`` is
         set, so existing clients consuming plain text are unaffected. Agentic
         clients can opt in and grep the envelope block for a reliable parse
-        target. ``ok`` is ``True`` when no warnings and no "Error:" prefix;
+        target. ``ok`` is ``True`` when no warnings and no error prefix;
         it's a heuristic but a practically useful one for "did this succeed?"
         """
         out = result
         if self.warnings:
             out += "\n\n" + "\n".join(self.warnings)
         if os.environ.get("OVERLEAF_STRUCTURED") == "1":
-            ok = not result.lstrip().startswith("Error:") and not self.warnings
+            ok = not result.startswith(ERROR_PREFIXES) and not self.warnings
             envelope = {"ok": ok, "warnings": self.warnings}
             out += f"\n\n<mcp-envelope>{json.dumps(envelope)}</mcp-envelope>"
         return out

@@ -50,7 +50,7 @@ content (no `structuredContent` copy). Set
 <mcp-envelope>{"ok": true, "warnings": []}</mcp-envelope>
 ```
 
-`ok` is `false` when the body starts with `Error:` or any warnings were
+`ok` is `false` when the call failed or any warnings were
 attached.
 
 ---
@@ -257,7 +257,7 @@ disabled for this tool — by design, this is the diagnostic escape hatch).
 |---|---|
 | `Cloned project '...'` | First pull; repo now exists |
 | `Synced project '...'` | Pull succeeded |
-| `Warning: Local changes exist.` | Working tree is dirty; refusing to pull |
+| `Error syncing: Local changes exist.` | Working tree is dirty; refusing to pull |
 | `Error syncing: ...` | Upstream refused; shown verbatim (this is where auth/ref errors surface) |
 
 ---
@@ -286,14 +286,13 @@ semantics.
 
 ## Error Handling
 
-Errors are returned as **text responses prefixed with `Error:`** — they
-do not raise out of the tool. This keeps the transport simple (one
-string-return contract) and lets the LLM read the error text directly.
+A failed call returns an MCP error (`isError: true`) whose text says what
+went wrong. Most start with `Error:`. In Python, the tool functions return
+that text or raise; `server.py` sets the flag.
 
 Soft failures (e.g. refresh couldn't reach Overleaf but a local snapshot
 exists) attach a `⚠ could not refresh from Overleaf: ...` warning line
-to the tool's body. Hard errors (misconfigured project, bad path, bad
-auth on a write) return `Error:` prefixes.
+to the tool's body, and the call still counts as a success.
 
 All error text that surfaces a Git remote URL has its embedded
 `user:password@` userinfo replaced with `<redacted>@` before it reaches
