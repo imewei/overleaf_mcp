@@ -49,6 +49,10 @@ repeated edit_file calls.
 """
 
 
+def _warnings(text: str) -> list[str]:
+    return [f"⚠ {warning}" for warning in text.split("\n\n⚠ ")[1:]]
+
+
 class _FinishReply(Middleware):
     """Add a missing envelope, and mark error text as an MCP error, not a success."""
 
@@ -60,13 +64,13 @@ class _FinishReply(Middleware):
         try:
             result = await call_next(context)
         except ToolError as e:
-            raise ToolError(add_envelope(str(e), [], failed=True)) from e
+            raise ToolError(add_envelope(str(e), _warnings(str(e)), failed=True)) from e
         block = result.content[0] if result.content else None
         if not isinstance(block, mt.TextContent):
             return result
         text = block.text
         if not text.endswith("</mcp-envelope>"):  # tools that don't use ToolContext.wrap()
-            text = add_envelope(text, [f"⚠ {w}" for w in text.split("\n\n⚠ ")[1:]])
+            text = add_envelope(text, _warnings(text))
         if text.startswith(ERROR_PREFIXES):
             raise ToolError(text)
         return result if text == block.text else ToolResult(content=text)

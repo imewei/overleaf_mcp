@@ -33,6 +33,11 @@ follows [SemVer](https://semver.org/).
   rejected, or leave the clone being repaired after its lock was released. On
   Python 3.10 it could also leave a waiting read stuck.
 - On Windows, a read could see another server's edit half done.
+- A failed call now also says if uncommitted or unpushed changes were moved out
+  of the way. Before, only successful replies did, and the next call had nothing
+  left to report. The same goes for a damaged clone that was replaced, and for
+  clean-up steps that fail.
+- Waiting for a cancelled call kept one CPU core busy.
 - **An edit that was not pushed yet could disappear** if someone made the same
   change on Overleaf and then reverted it.
 - A read could show old text without a warning if the cache expired at the wrong

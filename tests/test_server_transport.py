@@ -153,3 +153,19 @@ def test_raised_error_has_an_envelope(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("OVERLEAF_STRUCTURED", "1")
     envelope = '<mcp-envelope>{"ok": false, "warnings": []}</mcp-envelope>'
     assert asyncio.run(_run()) == f"{plain}\n\n{envelope}"
+
+
+def test_raised_error_keeps_its_warnings_in_the_envelope(monkeypatch: pytest.MonkeyPatch):
+    async def fake_call(self, context, call_next):
+        raise server.ToolError("No such path\n\n⚠ changes were stashed")
+
+    async def _run() -> str:
+        async with Client(server.mcp) as client:
+            result = await client.call_tool("list_projects", {}, raise_on_error=False)
+        return result.content[0].text
+
+    inner = type("_Fake", (server.Middleware,), {"on_call_tool": fake_call})()
+    monkeypatch.setattr(server.mcp, "middleware", [*server.mcp.middleware, inner])
+    monkeypatch.setenv("OVERLEAF_STRUCTURED", "1")
+    envelope = asyncio.run(_run()).split("<mcp-envelope>")[1].removesuffix("</mcp-envelope>")
+    assert json.loads(envelope) == {"ok": False, "warnings": ["⚠ changes were stashed"]}
