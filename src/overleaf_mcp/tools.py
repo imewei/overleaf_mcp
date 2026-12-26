@@ -58,7 +58,7 @@ from .git_ops import (
     to_the_end,
     validate_path,
 )
-from .latex import DOCUMENT_START, get_section_by_title, parse_sections
+from .latex import DOCUMENT_START, parse_sections
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +108,14 @@ async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str
                     "push_pending again. If that fails too, sync_project shows why. "
                     f"{reason}"
                 )
-            await run_local(_undo_commit, repo)
+            try:
+                await run_local(_undo_commit, repo)
+            except GitCommandError as undo_error:
+                return (
+                    "Error: Overleaf rejected the push, and undoing the local commit failed. The "
+                    "change is NOT on Overleaf, but the next successful edit will send it; do not "
+                    f"repeat it. {reason} {_redact_url(str(undo_error).strip())}"
+                )
             return (
                 "Error: Overleaf rejected the push, so the change was NOT saved and the "
                 "local commit was undone. The project probably changed on Overleaf: read "
@@ -207,7 +214,7 @@ def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg
         if written := [files[path] for path, content in changes.items() if content is not None]:
             index.add(written)
         index.commit(msg)
-    except Exception:
+    except Exception as e:
         for path, original in originals.items():
             with suppress(OSError):  # the disk may refuse again; do the rest anyway
                 if original is None:
@@ -217,8 +224,11 @@ def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg
         with suppress(GitCommandError):  # e.g. index.lock; report the first error
             repo.git.reset("--quiet", "--soft", head)  # a post-commit hook fails after the commit
             repo.git(literal_pathspecs=True).reset("--quiet", "--", *files.values())
-            if note:  # the caller gets the error, not the note, so put the changes back
+        if note:
+            try:
                 repo.git.stash("pop")
+            except GitCommandError:
+                raise RuntimeError(f"{e}\n\n⚠ {note}") from e
         raise
     return note
 
@@ -232,13 +242,20 @@ async def _save(
 ) -> str | None:
     """Commit and maybe push. Returns an error message, or None on success.
 
-    Run it with :func:`to_the_end`: a cancelled edit must be either on Overleaf or
+    A cancelled call waits for all of it, so that an edit Overleaf rejects is
     undone, not left for the next edit to push.
     """
-    repo_path = get_repo_path(project.project_id)
-    if note := await run_local(_commit, ctx.repo, repo_path, changes, msg):
-        ctx.warnings.append(f"⚠ {note}")
-    return await _push(ctx.repo, project) if push else None
+
+    async def save() -> str | None:
+        repo_path = get_repo_path(project.project_id)
+        if note := await run_local(_commit, ctx.repo, repo_path, changes, msg):
+            ctx.warnings.append(f"⚠ {note}")
+        error = await _push(ctx.repo, project) if push else None
+        if error:  # nobody sees the reply of a cancelled call
+            logger.warning("%s: %s", project.project_id, error)
+        return error
+
+    return await to_the_end(save())
 
 
 async def _read_text(path: Path, limit: int = -1, errors: str = "strict") -> str:
@@ -364,7 +381,7 @@ async def create_file(
                 f"No changes were written."
             )
 
-        if error := await to_the_end(_save(ctx, project, {target_path: content}, msg, push)):
+        if error := await _save(ctx, project, {target_path: content}, msg, push):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Created{' and pushed' if push else ''} '{file_path}'")
@@ -543,19 +560,19 @@ async def get_section_content(
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
         content = await _read_text(target_path)
-        section_content = get_section_by_title(content, section_title)
         sections = parse_sections(content)
+        matches = [s for s in sections if s["title"].lower() == section_title.lower()]
 
-        if section_content is None:
+        if not matches:
             available = ", ".join(f"'{s['title']}'" for s in sections)
             return ctx.wrap(
                 f"Error: Section '{section_title}' not found. Available sections: {available}"
             )
 
-        same_title = sum(s["title"].lower() == section_title.lower() for s in sections)
-        if same_title > 1:
-            ctx.warnings.append(f"⚠ {same_title} sections have this title; this is the first")
+        if len(matches) > 1:
+            ctx.warnings.append(f"⚠ {len(matches)} sections have this title; this is the first")
 
+        section_content = content[matches[0]["start_pos"] : matches[0]["end_pos"]]
         return ctx.wrap(f"Content of section '{section_title}':\n\n{section_content}")
 
 
@@ -853,7 +870,7 @@ async def edit_file(
                 f"No changes were written."
             )
 
-        if error := await to_the_end(_save(ctx, project, {target_path: new_content}, msg, push)):
+        if error := await _save(ctx, project, {target_path: new_content}, msg, push):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Edited{' and pushed' if push else ''} '{file_path}'")
@@ -911,7 +928,7 @@ async def edit_files(
             return ctx.wrap(f"Dry run: would apply {summary}\nNo changes were written.")
 
         msg = commit_message or f"Edit {', '.join(files)}"
-        if error := await to_the_end(_save(ctx, project, contents, msg, push)):
+        if error := await _save(ctx, project, contents, msg, push):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Applied{' and pushed' if push else ''} {summary}")
@@ -950,7 +967,7 @@ async def rewrite_file(
                 f"No changes were written."
             )
 
-        if error := await to_the_end(_save(ctx, project, {target_path: content}, msg, push)):
+        if error := await _save(ctx, project, {target_path: content}, msg, push):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Rewrote{' and pushed' if push else ''} '{file_path}'")
@@ -1014,9 +1031,7 @@ async def update_section(
         body = f"\n{new_content.strip()}\n"
         new_file_content = _splice(content, section["body_pos"], section["end_pos"], body)
 
-        if error := await to_the_end(
-            _save(ctx, project, {target_path: new_file_content}, msg, push)
-        ):
+        if error := await _save(ctx, project, {target_path: new_file_content}, msg, push):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Updated section '{section_title}'{' and pushed' if push else ''}")
@@ -1179,7 +1194,7 @@ async def delete_file(
                 f"Dry run: would delete '{file_path}' ({len(committed)} bytes)\nNo changes were written."
             )
 
-        if error := await to_the_end(_save(ctx, project, {target_path: None}, msg, push)):
+        if error := await _save(ctx, project, {target_path: None}, msg, push):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Deleted{' and pushed' if push else ''} '{file_path}'")

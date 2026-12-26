@@ -19,6 +19,7 @@ No MCP protocol knowledge lives here — that stays in ``tools.py`` and
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import hashlib
 import json
 import logging
@@ -35,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import anyio
 from git import GitCommandError, InvalidGitRepositoryError, Repo
 
 from .config import ProjectConfig, TEMP_DIR
@@ -291,9 +293,11 @@ def _rwlock_for(project_id: str) -> _RWLock:
 def _try_lock(fd: int, *, shared: bool) -> bool:
     """Try to lock an open file against other processes. The OS frees it if we die."""
     if sys.platform == "win32":
-        try:  # msvcrt has no shared locks, so reads there take turns
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
+        # msvcrt.locking() has no shared locks. Flags: 1 = don't wait, 2 = exclusive.
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+        overlapped = ctypes.create_string_buffer(32)  # an empty OVERLAPPED: lock from byte 0
+        flags = 1 if shared else 1 | 2
+        if not ctypes.windll.kernel32.LockFileEx(handle, flags, 0, 1, 0, overlapped):
             return False
     else:
         try:
@@ -462,25 +466,33 @@ def _open_repo(repo_path: Path) -> Repo:
     return repo
 
 
-def _prepare(project: ProjectConfig) -> Repo | None:
-    """Open the clone ready for a fetch, or return None if there is none to use."""
+def _prepare(project: ProjectConfig) -> tuple[Repo | None, str]:
+    """Open the clone ready for a fetch, or return None if there is none to use.
+
+    Also returns a note if there was one, but it was damaged and had to be set aside.
+    """
     repo_path = get_repo_path(project.project_id)
     if not repo_path.exists():
-        return None
+        return None, ""
     try:
         repo = _open_repo(repo_path)
     except InvalidGitRepositoryError:
         aside = repo_path.with_name(f"{repo_path.name}.broken-{time.time_ns()}")
         logger.warning("clone %s is not a Git repository; moved to %s", repo_path, aside.name)
         repo_path.rename(aside)
-        return None
+        if not any(aside.iterdir()):
+            return None, ""
+        return None, (
+            f"the local copy was damaged, so it was moved to {aside} and downloaded again. "
+            "Edits that were not pushed are only there"
+        )
     # Belt-and-braces for clones predating this change: stamp on every open.
-    # Idempotent fast path returns immediately if user.name is already set.
+    # Writes nothing if user.name and user.email are already set.
     config_git_user(repo)
     git_url = _build_git_url(project)
     if repo.remotes.origin.url != git_url:
         repo.remotes.origin.set_url(git_url)
-    return repo
+    return repo, ""
 
 
 def _still_cloning(project_id: str) -> str:
@@ -545,10 +557,13 @@ def _integrate(project: ProjectConfig, repo: Repo, fetched_at: float) -> Repo:
             try:
                 _update(repo)  # even if nothing was stashed: unstaging may have been enough
             except GitCommandError as final:  # something else is wrong, so put them back
+                reason = _redact_url(str(final).strip())
                 if stashed:
-                    with suppress(GitCommandError):
+                    try:
                         repo.git.stash("pop", "--index")
-                raise StaleRepoWarning(_redact_url(str(final).strip())) from final
+                    except GitCommandError:
+                        reason += f". Also, {stashed}"
+                raise StaleRepoWarning(reason) from final
             except StaleRepoWarning as w:
                 raise StaleRepoWarning(f"{w}. Also, {stashed}" if stashed else str(w)) from w
     _LAST_PULL[_pull_cache_key(project)] = fetched_at
@@ -570,7 +585,9 @@ def _update(repo: Repo) -> None:
 
 
 def _stash_leftovers(repo: Repo) -> str:
-    """Stash uncommitted changes that block an update; return a note, or "" if none do.
+    """Stash uncommitted changes and untracked files that block an update.
+
+    Returns a note, or "" if there was nothing to stash.
 
     A server killed between writing and committing leaves them. No tool can
     discard them, so the project would never refresh again.
@@ -614,6 +631,7 @@ def _stash(repo: Repo, paths: list[str]) -> str:
     repo.git(literal_pathspecs=True).stash(
         "push", "--all", "--message", "overleaf-mcp leftovers", "--", *paths
     )
+    logger.warning("stashed uncommitted changes in %s: %s", repo.working_dir, ", ".join(paths))
     return (
         "uncommitted changes in the local copy were in the way, so they were moved to "
         f"'git stash' in {repo.working_dir}. They are NOT on Overleaf"
@@ -685,7 +703,7 @@ def ensure_repo(
     cache_key = _pull_cache_key(project)
 
     if not _fetch_only:
-        repo = _prepare(project)
+        repo, _ = _prepare(project)
     elif repo_path.exists():
         repo = Repo(repo_path)
     else:
@@ -775,18 +793,21 @@ async def refresh_repo(project: ProjectConfig, *, force_pull: bool) -> Repo:
     Only the fetch may time out. A timed-out thread is abandoned, not stopped, and
     would go on changing the clone after the lock is released.
     """
-    repo = await run_local(_prepare, project)
+    repo, note = await run_local(_prepare, project)
     if repo and not force_pull and _is_fresh(_pull_cache_key(project)):
         return repo
     fetched_at = time.monotonic()
     repo = await _run_blocking(
         ensure_repo, project, force_pull=True, _retry_sync=False, _fetch_only=True
     )
-    return await run_local(_integrate, project, repo, fetched_at)
+    repo = await run_local(_integrate, project, repo, fetched_at)
+    if note:
+        raise LocalChangesStashed(note)
+    return repo
 
 
 async def run_local(fn: Callable[..., _T], *args: Any) -> _T:
-    """Run a local Git step that changes the clone, always to the end and without a timeout."""
+    """Run a blocking local step in a thread, always to the end and without a timeout."""
     return await to_the_end(asyncio.to_thread(fn, *args))
 
 
@@ -800,7 +821,8 @@ async def to_the_end(step: Coroutine[Any, Any, _T]) -> _T:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
         while not work.done():
-            with suppress(asyncio.CancelledError):
+            # Unshielded, a cancelled anyio scope cancels every wait at once: a busy loop.
+            with suppress(asyncio.CancelledError), anyio.CancelScope(shield=True):
                 await asyncio.wait({work})
         raise
 
@@ -1027,6 +1049,7 @@ async def acquire_project(
     timing_on = os.environ.get("OVERLEAF_TIMING") == "1"
     started = time.monotonic() if timing_on else 0.0
     stale = False
+    warnings: list[str] = []
 
     try:
         # Checked before locking: a stale reader must queue only once, for the refresh.
@@ -1096,6 +1119,11 @@ async def acquire_project(
         assert repo is not None  # nosec B101
         async with project_lock(project.project_id, shared=True):
             yield ToolContext(repo=repo, warnings=warnings)
+    except Exception as e:
+        if not warnings:
+            raise
+        # The next call won't repeat them: they may say where unsaved work went.
+        raise RuntimeError("\n\n".join([str(e), *warnings])) from e
     finally:
         if timing_on:
             elapsed_ms = (time.monotonic() - started) * 1000.0

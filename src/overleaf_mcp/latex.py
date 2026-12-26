@@ -10,27 +10,28 @@ from __future__ import annotations
 import re
 from typing import Any
 
+_GAP = r"(?:\s|%[^\n]*\n)*"  # spaces, line breaks and comments
+_INLINE_CODE = r"lstinline(?:\[[^\]\n]*\])?|mintinline(?:\[[^\]\n]*\])?\{[^}\n]*\}"
+
 # Finds \part ... \subparagraph, starred or not, up to the "[" or "{" that follows
 # (spaces, line breaks and comments may come between),
 # and \end{document}. What comes first is skipped, so that nothing inside it counts:
 # escapes (\\, \%), code listings, URLs (where % is literal) and comments.
 _TOKEN_PATTERN = re.compile(
     r"\\[\\%]"
-    r"|\\begin(?:\s|%[^\n]*\n)*\{(?P<env>verbatim\*?|[BL]?Verbatim\*?|lstlisting|minted|comment"
+    r"|\\begin" + _GAP + r"\{(?P<env>verbatim\*?|[BL]?Verbatim\*?|lstlisting|minted|comment"
     r"|filecontents\*?)\}(?s:.*?)\\end\{(?P=env)\}"
-    r"|(?P<begin>\\begin(?:\s|%[^\n]*\n)*\{document\})"
+    r"|(?P<begin>\\begin" + _GAP + r"\{document\})"
     r"|\\verb\*?(?P<verb>[^A-Za-z\s*]).*?(?P=verb)"
-    r"|\\(?:lstinline(?:\[[^\]\n]*\])?|mintinline(?:\[[^\]\n]*\])?\{[^}\n]*\})"
-    r"(?P<quote>[^A-Za-z\s*\[{]).*?(?P=quote)"
-    r"|\\(?:url|path|nolinkurl|href|lstinline(?:\[[^\]\n]*\])?|mintinline(?:\[[^\]\n]*\])?\{[^}\n]*\})"
-    r"\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\}"
+    r"|\\(?:" + _INLINE_CODE + r")(?P<quote>[^A-Za-z\s*\[{]).*?(?P=quote)"
+    r"|\\(?:url|path|nolinkurl|href|" + _INLINE_CODE + r")\s*\{(?:[^{}\n]|\{[^{}\n]*\})*\}"
     r"|%[^\n]*"
-    r"|(?P<end>\\end(?:\s|%[^\n]*\n)*\{document\})"
+    r"|(?P<end>\\end" + _GAP + r"\{document\})"
     r"|\\(?P<type>part|chapter|section|subsection|subsubsection|paragraph|subparagraph)"
     r"(?:\s|\*|%[^\n]*\n)*(?=[\[{])"
 )
-DOCUMENT_START = re.compile(r"\\begin(?:\s|%[^\n]*\n)*\{document\}")
-_GAP_PATTERN = re.compile(r"(?:\s|%[^\n]*\n)*")
+DOCUMENT_START = re.compile(r"\\begin" + _GAP + r"\{document\}")
+_GAP_PATTERN = re.compile(_GAP)
 _GROUP_PATTERN = re.compile(r"\\.|%[^\n]*|[{}\]]|\n[ \t]*\n", re.DOTALL)
 
 
@@ -101,14 +102,3 @@ def parse_sections(content: str) -> list[dict[str, Any]]:
         end = section["start_pos"]
 
     return sections
-
-
-def get_section_by_title(content: str, title: str) -> str | None:
-    """Return the full content of a section matched by case-insensitive title."""
-    sections = parse_sections(content)
-
-    for section in sections:
-        if section["title"].lower() == title.lower():
-            return content[section["start_pos"] : section["end_pos"]]
-
-    return None

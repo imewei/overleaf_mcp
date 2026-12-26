@@ -129,7 +129,7 @@ write is queued.
 The lock also covers **other server processes**. Each Claude session starts its
 own server, and all of them use the same clones, so `project_lock` locks
 `<project_id>.lock` beside the clone too. The operating system frees that lock
-if a server dies. On Windows, reads don't take it.
+if a server dies.
 
 ### Why is this keyed per-project?
 
@@ -269,7 +269,7 @@ the primitives tools compose:
 
 ### `latex.py` (pure, no I/O)
 
-`parse_sections(content)` and `get_section_by_title(content, title)`.
+`parse_sections(content)`.
 Zero dependencies on the rest of the package — reusable in isolation,
 trivial to unit-test.
 
