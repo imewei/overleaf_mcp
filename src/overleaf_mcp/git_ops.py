@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -479,6 +480,8 @@ def _prepare(project: ProjectConfig) -> tuple[Repo | None, str]:
     except InvalidGitRepositoryError:
         aside = repo_path.with_name(f"{repo_path.name}.broken-{time.time_ns()}")
         logger.warning("clone %s is not a Git repository; moved to %s", repo_path, aside.name)
+        # Ends the Git processes of earlier calls: Windows can't rename a folder in use.
+        gc.collect()
         repo_path.rename(aside)
         if not any(aside.iterdir()):
             return None, ""
