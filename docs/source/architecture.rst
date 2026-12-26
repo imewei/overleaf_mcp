@@ -126,7 +126,7 @@ a write is queued.
 The lock also covers **other server processes**. Each Claude session starts its
 own server, and all of them use the same clones, so ``project_lock`` locks
 ``<project_id>.lock`` beside the clone too. The operating system frees that lock
-if a server dies. On Windows, reads don't take it.
+if a server dies.
 
 Why keyed per-project
 ~~~~~~~~~~~~~~~~~~~~~
@@ -270,7 +270,7 @@ What lives where (file-by-file)
       - Everything that touches Git or the event loop.
     * - ``latex.py``
       - ~60
-      - ``parse_sections`` + ``get_section_by_title``. Pure, no I/O.
+      - ``parse_sections``. Pure, no I/O.
     * - ``config.py``
       - ~150
       - pydantic models + mtime-cached loader.

@@ -994,6 +994,7 @@ def test_read_file_truncates_oversized_content(tmp_path: Path, monkeypatch: pyte
     big.write_text("X" * 5000)
 
     fake_repo = _make_fake_repo()
+    monkeypatch.setattr(git_ops, "_prepare", lambda project: (fake_repo, ""))
     with patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo):
         result = asyncio.run(
             read_file_tool(
@@ -1023,6 +1024,7 @@ def test_read_file_returns_full_content_under_limit(
     small.write_text("hello world")
 
     fake_repo = _make_fake_repo()
+    monkeypatch.setattr(git_ops, "_prepare", lambda project: (fake_repo, ""))
     with patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo):
         result = asyncio.run(
             read_file_tool(

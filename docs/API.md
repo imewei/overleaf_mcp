@@ -30,6 +30,10 @@ Read tools under the same project run **concurrently** (shared lock).
 Write tools take the writer lock — one writer at a time per project,
 across the whole process.
 
+Edits start from the last commit, not from the files on disk. Uncommitted
+changes in the local clone, for example from a server that was killed, are
+moved to `git stash` there when an edit is saved, and the reply says so.
+
 If Overleaf rejects a push (usually because someone edited the project at
 the same moment), the write returns `Error: Overleaf rejected the push…` and
 its local commit is undone. Read the file again, then retry. If Overleaf is
@@ -123,7 +127,7 @@ Read a text file. Guarded against runaway context usage.
 | `file_path` | `str` | — | Path relative to project root |
 | `max_bytes` | `int` | `200000` | Truncate output past this length. Clamped to `[1000, 2000000]`. |
 
-When truncated, appends `[file truncated at N bytes]`. For large LaTeX
+When truncated, appends `[file truncated at N characters]`. For large LaTeX
 documents, prefer `get_section_content` — it's smaller and avoids the
 ceiling.
 

@@ -30,11 +30,13 @@ import threading
 import time
 from pathlib import Path
 
+import anyio
 import pytest
 from git import Git, GitCommandError, HookExecutionError, IndexFile, Remote, Repo
 
 from overleaf_mcp import config as config_mod
 from overleaf_mcp import git_ops, tools
+from overleaf_mcp.latex import parse_sections
 from overleaf_mcp.tools import execute_tool
 
 
@@ -375,7 +377,7 @@ def test_colliding_edit_can_be_retried(bare_repo, monkeypatch):
     edit = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
     assert run("edit_file", edit).startswith("Error: Overleaf rejected the push")
     assert "Hello" in (clone / "main.tex").read_text()
-    assert (clone / "refs.bib").read_text() == "uncommitted local work"
+    assert Repo(clone).git.show("stash@{0}:refs.bib") == "uncommitted local work"
     # The next read must refresh even though the last pull is within the TTL.
     assert "from the web editor" in run("read_file", {"file_path": "web.tex"})
     assert "Edited and pushed" in run("edit_file", edit)
@@ -396,6 +398,23 @@ def test_unreachable_overleaf_keeps_commit_for_next_push(bare_repo, monkeypatch)
     away.rename(remote)
     assert "Created and pushed" in run("create_file", {"file_path": "b.tex", "content": "B"})
     assert {"a.tex", "b.tex"} <= {b.path for b in bare.head.commit.tree}
+
+
+def _cloned(tmp_path: Path) -> Repo:
+    run("list_files", {})
+    return Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+
+
+def _fail_git(monkeypatch, *command: str) -> None:
+    """Make one Git command fail, for example ``stash pop``."""
+    real_process = Git._call_process
+
+    def process(self, method, *args, **kwargs):
+        if (method, *args)[: len(command)] == command:
+            raise GitCommandError(command, 128, b"index.lock: File exists")
+        return real_process(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "_call_process", process)
 
 
 def _collaborator_edits(tmp_path: Path, file_name: str, text: str) -> None:
@@ -714,7 +733,7 @@ def test_edit_file_rejects_ambiguous_match(bare_repo):
         "edit_file",
         {"file_path": "dup.tex", "old_string": "X", "new_string": "Y"},
     )
-    assert "appears 3 times" in result
+    assert "appears more than once" in result
     assert "more specific" in result
 
 
@@ -810,7 +829,7 @@ def test_edit_files_makes_one_commit(bare_repo):
     ("bad", "problem"),
     [
         (_edit("refs.bib", "absent", "x"), "old_string not found in 'refs.bib'"),
-        (_edit("main.tex", "section", "x"), "appears 2 times"),
+        (_edit("main.tex", "section", "x"), "appears more than once"),
         (_edit("nope.tex", "a", "b"), "File 'nope.tex' not found"),
     ],
 )
@@ -835,11 +854,10 @@ def test_edit_files_restores_files_when_saving_fails(bare_repo, monkeypatch, fai
     def fail(*args, **kwargs):
         raise OSError("disk full")
 
-    def write(path: Path, content: str) -> None:
-        if path.name == "refs.bib":
-            path.write_text("half")
+    def write(repo_path: Path, path: Path, data: bytes) -> None:
+        if path.name == "refs.bib" and b"Baz" in data:
             fail()
-        real_write(path, content)
+        real_write(repo_path, path, data)
 
     edits = [_edit("main.tex", "Hello", "Bye"), _edit("refs.bib", "Foo", "Baz")]
     with monkeypatch.context() as patched:
@@ -1130,12 +1148,14 @@ def test_timed_out_fetch_never_moves_the_clone(bare_repo, monkeypatch):
 
 def test_timed_out_push_says_what_to_do(bare_repo, monkeypatch):
     run("list_files", {})
-    real_push, finished = Remote.push, threading.Event()
+    real_process, finished = Git._call_process, threading.Event()
 
-    def slow_push(self, *args, **kwargs):
+    def slow_push(self, method, *args, **kwargs):
+        if method != "push":
+            return real_process(self, method, *args, **kwargs)
         time.sleep(1.5)
         try:
-            return real_push(self, *args, **kwargs)
+            return real_process(self, method, *args, **kwargs)
         finally:
             finished.set()
 
@@ -1146,7 +1166,7 @@ def test_timed_out_push_says_what_to_do(bare_repo, monkeypatch):
         return result
 
     with monkeypatch.context() as patched:
-        patched.setattr(Remote, "push", slow_push)
+        patched.setattr(Git, "_call_process", slow_push)
         patched.setenv("OVERLEAF_GIT_TIMEOUT", "1")
         result = asyncio.run(edit_then_wait())
     assert result.startswith("Error: committed locally")
@@ -1222,10 +1242,14 @@ def test_slow_clone_is_not_started_twice(bare_repo, monkeypatch):
 
 def test_clone_folder_of_a_killed_server_is_removed(bare_repo):
     tmp_path, _ = bare_repo
-    leftover = tmp_path / "overleaf_cache" / f".{PROJECT_ID}-abc"
-    (leftover / ".git").mkdir(parents=True)
+    cache = tmp_path / "overleaf_cache"
+    leftover = cache / f".{PROJECT_ID}.cloning-abc"
+    others = [cache / f".{PROJECT_ID}-v2.cloning-abc", cache / f".{PROJECT_ID}.backup"]
+    for folder in (leftover, *others):
+        (folder / ".git").mkdir(parents=True)
     run("list_files", {})
     assert not leftover.exists()
+    assert all(folder.exists() for folder in others)
 
 
 def test_files_that_block_nothing_are_not_stashed(bare_repo):
@@ -1286,8 +1310,7 @@ def test_stash_that_does_not_help_is_put_back(bare_repo, monkeypatch):
 def test_failing_post_commit_hook_undoes_the_commit(bare_repo):
     """Git runs it after moving HEAD, so restoring the files alone isn't enough."""
     tmp_path, bare = bare_repo
-    run("list_files", {})
-    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    clone = _cloned(tmp_path)
     before = clone.head.commit.hexsha
     hook = Path(clone.git_dir) / "hooks" / "post-commit"
     hook.parent.mkdir(exist_ok=True)
@@ -1311,7 +1334,7 @@ def test_lock_file_of_a_dead_git_is_cleared(bare_repo, lock):
     path.touch()
     args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
     if lock == "index.lock":  # a recent one may belong to a live process
-        with pytest.raises(OSError, match=r"index\.lock"):
+        with pytest.raises(GitCommandError, match=r"index\.lock"):
             run("edit_file", args)
     os.utime(path, (time.time() - 3600,) * 2)
     assert run("edit_file", args).startswith("Edited and pushed")
@@ -1350,8 +1373,7 @@ def test_failed_save_is_undone(bare_repo, monkeypatch, tool, args):
 
 def test_cancelled_save_finishes_before_the_lock_is_released(bare_repo, monkeypatch):
     tmp_path, _ = bare_repo
-    run("list_files", {})
-    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    clone = _cloned(tmp_path)
     real_commit, started = IndexFile.commit, threading.Event()
 
     def slow_commit(self, *args, **kwargs):
@@ -1434,3 +1456,774 @@ def test_default_project_may_be_a_display_name(bare_repo):
     config_mod._CONFIG_CACHE = None
     assert "Hello" in run("read_file", {"file_path": "main.tex"})
     assert "Hello" in run("read_file", {"file_path": "main.tex", "project_name": "My Paper"})
+
+
+# ---------------------------------------------------------------------------
+# Whole-server review findings
+# ---------------------------------------------------------------------------
+
+
+def test_repeated_section_title_is_not_guessed(bare_repo):
+    text = "\\section{Results}\none\n\\section{Mid}\n\\section{Results}\ntwo\n"
+    run("create_file", {"file_path": "dup.tex", "content": text})
+    args = {"file_path": "dup.tex", "section_title": "results"}
+    assert run("update_section", {**args, "new_content": "X"}).startswith("Error: 2 sections")
+    assert text in run("read_file", {"file_path": "dup.tex"})
+    assert "2 sections have this title" in run("get_section_content", args)
+
+
+def test_folder_is_not_a_file(bare_repo):
+    run("create_file", {"file_path": "chapters/a.tex", "content": "x"})
+    for tool, args in {
+        "read_file": {},
+        "get_sections": {},
+        "delete_file": {},
+        "rewrite_file": {"content": "x"},
+        "edit_file": {"old_string": "x", "new_string": "y"},
+    }.items():
+        result = run(tool, {"file_path": "chapters", **args})
+        assert result.startswith("Error: File 'chapters' not found"), tool
+
+
+def test_get_diff_ignores_the_users_git_settings(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    (tmp_path / "overleaf_cache" / PROJECT_ID / "main.tex").write_text("changed\n")
+    settings = tmp_path / "gitconfig"
+    settings.write_text("[diff]\n\texternal = false\n[color]\n\tui = always\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    assert "\n+changed" in run("get_diff", {})
+    assert "\x1b" not in run("get_diff", {"mode": "stat"})
+    # A file name is not a revision.
+    assert run("get_diff", {"from_ref": "main.tex"}).startswith("Error getting diff:")
+
+
+def test_timeout_says_what_happened(bare_repo, monkeypatch):
+    run("list_files", {})
+    monkeypatch.setenv("OVERLEAF_GIT_TIMEOUT", "0.00001")
+    with pytest.raises(asyncio.TimeoutError, match="OVERLEAF_GIT_TIMEOUT"):
+        run("sync_project", {})
+
+
+def test_config_names_the_missing_field(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_text('{"projects": {"thesis": {"projectId": "p"}}}')
+    monkeypatch.setattr(config_mod, "CONFIG_FILE", str(config))
+    with pytest.raises(ValueError, match="'thesis'.*has no gitToken"):
+        run("list_projects", {})
+
+
+def test_cancelled_writer_does_not_strand_a_reader():
+    """Python 3.10 loses the wake-up when the writer is cancelled in the same tick."""
+
+    async def _run():
+        lock, release = git_ops._RWLock(), asyncio.Event()
+
+        async def first():
+            async with lock.exclusive():
+                await release.wait()
+            writer.cancel()
+
+        async def use(access):
+            async with access:
+                pass
+
+        holder = asyncio.create_task(first())
+        await asyncio.sleep(0)
+        reader = asyncio.create_task(use(lock.shared()))
+        await asyncio.sleep(0)
+        writer = asyncio.create_task(use(lock.exclusive()))
+        await asyncio.sleep(0)
+        release.set()
+        await holder
+        await asyncio.wait_for(reader, 2)
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_edit_never_publishes_what_a_killed_edit_left(bare_repo, staged):
+    tmp_path, bare = bare_repo
+    clone = _cloned(tmp_path)
+    (Path(clone.working_dir) / "main.tex").write_text("cut off")
+    if staged:
+        clone.index.add(["main.tex"])
+    result = run("create_file", {"file_path": "new.tex", "content": "x"})
+    assert result.startswith("Created and pushed") and "git stash" in result
+    assert "Hello" in bare.git.show("HEAD:main.tex")
+    assert clone.git.show("stash@{0}:main.tex") == "cut off"
+    # Editing the same file must not start from the leftover either.
+    (Path(clone.working_dir) / "main.tex").write_text("Hello, cut off")
+    edit = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+    assert run("edit_file", edit).startswith("Edited and pushed")
+    assert "cut off" not in bare.git.show("HEAD:main.tex")
+
+
+def test_edits_keep_the_other_line_endings(bare_repo):
+    tmp_path, bare = bare_repo
+    path = tmp_path / "overleaf_cache" / PROJECT_ID / "mixed.tex"
+    run("list_files", {})
+    text = b"\\section{A}\r\none\r\n\\section{B}\ntwo\rend\n"
+    path.write_bytes(text)
+    clone = Repo(path.parent)
+    clone.index.add(["mixed.tex"])
+    clone.index.commit("add mixed.tex")
+
+    def edited(old: bytes, new: bytes) -> bool:
+        nonlocal text
+        text = text.replace(old, new)
+        return path.read_bytes() == text
+
+    args = {"file_path": "mixed.tex"}
+    run("edit_file", {**args, "old_string": "{A}\none", "new_string": "{A}\n1"})
+    assert edited(b"one", b"1")
+    run("edit_files", {"edits": [_edit("mixed.tex", "two", "2")]})
+    assert edited(b"two", b"2")
+    run("update_section", {**args, "section_title": "A", "new_content": "x\ny"})
+    assert edited(b"\r\n1\r\n", b"\r\nx\r\ny\r\n")
+    run("edit_file", {**args, "old_string": "x\r\ny", "new_string": "p\r\nq"})
+    assert edited(b"x\r\ny", b"p\r\nq")
+
+
+@pytest.mark.parametrize(
+    ("old", "error"),
+    [("aa", "Error: old_string appears more than once"), ("", "Error: old_string is empty")],
+)
+def test_unclear_match_is_refused(bare_repo, old, error):
+    run("create_file", {"file_path": "a.tex", "content": "aaa"})
+    edit = {"file_path": "a.tex", "old_string": old, "new_string": "b"}
+    assert run("edit_file", edit).startswith(error)
+    assert run("edit_files", {"edits": [edit]}).startswith(error)
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "\\section[Short% ]\n title]{B}",
+        "\\section%\n{B}",
+        "\\section*% note\n  {B}",
+        "\\section [s]% x\n{B}",
+        "\\section *{B}",
+    ],
+)
+def test_heading_split_by_a_comment_is_still_a_boundary(heading):
+    text = f"\\section{{A}}\none\n{heading}\ntwo\n"
+    sections = parse_sections(text)
+    assert [s["title"] for s in sections] == ["A", "B"]
+    assert text[sections[0]["body_pos"] : sections[0]["end_pos"]] == "\none\n"
+    assert not parse_sections("\\sectionmark{B}")
+
+
+def test_late_push_does_not_publish_a_local_only_edit(bare_repo, monkeypatch):
+    """A push that timed out before Git started must send only its own commit."""
+    _, bare = bare_repo
+    run("list_files", {})
+    real_process = Git._call_process
+    started, go_on, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def held_push(self, method, *args, **kwargs):
+        if method != "push":
+            return real_process(self, method, *args, **kwargs)
+        started.set()
+        go_on.wait(20)
+        try:
+            return real_process(self, method, *args, **kwargs)
+        finally:
+            finished.set()
+
+    async def _run():
+        first = {"file_path": "one.tex", "content": "1"}
+        with monkeypatch.context() as patched:
+            patched.setenv("OVERLEAF_GIT_TIMEOUT", "1")
+            assert "did not finish in time" in await execute_tool("create_file", first)
+        assert started.is_set()
+        private = {"file_path": "private.tex", "content": "2", "push": False}
+        assert (await execute_tool("create_file", private)).startswith("Created '")
+        go_on.set()
+        await asyncio.to_thread(finished.wait, 20)
+
+    monkeypatch.setattr(Git, "_call_process", held_push)
+    asyncio.run(_run())
+    published = {blob.path for blob in bare.head.commit.tree}
+    assert "one.tex" in published and "private.tex" not in published
+
+
+def test_cancelling_does_not_keep_a_rejected_edit(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    before = clone.head.commit.hexsha
+    _before_push(monkeypatch, lambda: _collaborator_edits(tmp_path, "refs.bib", "theirs\n"))
+    real_undo, undoing = tools._undo_commit, threading.Event()
+
+    def undo(repo):
+        undoing.set()
+        time.sleep(0.3)
+        real_undo(repo)
+
+    monkeypatch.setattr(tools, "_undo_commit", undo)
+
+    async def _run():
+        args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+        call = asyncio.create_task(execute_tool("edit_file", args))
+        await asyncio.to_thread(undoing.wait, 20)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(_run())
+    assert clone.head.commit.hexsha == before
+
+
+def test_repairs_finish_before_the_lock_is_released(bare_repo, monkeypatch):
+    """They used to run in the thread that a timeout abandons."""
+    run("list_files", {})
+    real_open, done = git_ops._open_repo, []
+
+    def slow_open(repo_path):
+        time.sleep(0.5)
+        repo = real_open(repo_path)
+        done.append(True)
+        return repo
+
+    monkeypatch.setattr(git_ops, "_open_repo", slow_open)
+    monkeypatch.setenv("OVERLEAF_GIT_TIMEOUT", "0.1")
+    git_ops._LAST_PULL.clear()
+
+    async def _run():
+        await execute_tool("list_files", {})
+        assert done == [True]  # checked here: asyncio.run() waits for abandoned threads
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("end", ["\\end {document}", "\\end%\n{document}"])
+def test_end_of_document_may_be_split(end):
+    text = f"\\section{{A}}\none\n{end}\nnotes\n"
+    assert text[parse_sections(text)[0]["end_pos"] :] == f"{end}\nnotes\n"
+
+
+def test_edit_never_publishes_a_change_that_is_only_staged(bare_repo):
+    tmp_path, bare = bare_repo
+    clone = _cloned(tmp_path)
+    path = Path(clone.working_dir) / "main.tex"
+    before = path.read_bytes()
+    path.write_text("staged")
+    clone.index.add(["main.tex"])
+    path.write_bytes(before)
+    _collaborator_edits(tmp_path, "main.tex", "Hello from Overleaf\n")  # used to block the refresh
+    assert run("create_file", {"file_path": "new.tex", "content": "x"}).startswith("Created")
+    assert "Hello from Overleaf" in bare.git.show("HEAD:main.tex")
+
+
+def test_file_of_a_killed_create_is_not_part_of_the_project(bare_repo):
+    tmp_path, bare = bare_repo
+    clone = _cloned(tmp_path)
+    (Path(clone.working_dir) / "new.tex").write_text("abandoned")
+    edit = {"file_path": "new.tex", "old_string": "abandoned", "new_string": "x"}
+    assert run("edit_file", edit).startswith("Error: File 'new.tex' not found")
+    result = run("create_file", {"file_path": "new.tex", "content": "mine"})
+    assert result.startswith("Created and pushed") and "git stash" in result
+    assert bare.git.show("HEAD:new.tex") == "mine"
+    assert "abandoned" in clone.git.stash("show", "-p", "--include-untracked")
+
+
+@pytest.mark.parametrize("content", ["Bye", None])
+def test_dry_runs_and_refused_edits_leave_local_work_alone(bare_repo, content):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    notes = tmp_path / "overleaf_cache" / PROJECT_ID / "refs.bib"
+    notes.write_text("my local work")
+    edit = {"file_path": "main.tex", "old_string": "Hello" if content else "absent"}
+    run("edit_file", {**edit, "new_string": "Bye", "dry_run": bool(content)})
+    assert notes.read_text() == "my local work"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids '*' in names")
+def test_deleting_a_file_named_like_a_pattern_deletes_only_that_file(bare_repo):
+    _, bare = bare_repo
+    run("create_file", {"file_path": "*.tex", "content": "star"})
+    assert run("delete_file", {"file_path": "*.tex"}).startswith("Deleted and pushed")
+    names = [blob.path for blob in bare.head.commit.tree]
+    assert "main.tex" in names and "*.tex" not in names
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need a privilege")
+def test_symbolic_links_are_not_edited(bare_repo):
+    tmp_path, bare = bare_repo
+    clone = _cloned(tmp_path)
+    (Path(clone.working_dir) / "alias.tex").symlink_to("main.tex")
+    clone.index.add(["alias.tex"])
+    clone.index.commit("add alias")
+    with pytest.raises(ValueError, match="symbolic link"):
+        run("delete_file", {"file_path": "alias.tex"})
+    assert "Hello" in run("read_file", {"file_path": "alias.tex"})
+    assert "Hello" in bare.git.show("HEAD:main.tex")
+
+
+def test_name_that_differs_only_in_case(bare_repo):
+    """On macOS and Windows it is the same file, and must not be replaced."""
+    tmp_path, bare = bare_repo
+    run("list_files", {})
+    if not (tmp_path / "overleaf_cache" / PROJECT_ID / "MAIN.tex").exists():
+        pytest.skip("this file system tells them apart")
+    with pytest.raises(ValueError, match="did you mean 'main.tex'"):
+        run("create_file", {"file_path": "MAIN.tex", "content": "x"})
+    assert "Hello" in bare.git.show("HEAD:main.tex")
+
+
+def test_cancelling_during_a_push_that_is_rejected_undoes_the_edit(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    before = clone.head.commit.hexsha
+    _before_push(monkeypatch, lambda: _collaborator_edits(tmp_path, "refs.bib", "theirs\n"))
+    real_process, pushing = Git._call_process, threading.Event()
+
+    def slow_push(self, method, *args, **kwargs):
+        if method == "push" and str(self.working_dir) == str(clone.working_dir):
+            pushing.set()
+            time.sleep(0.5)
+        return real_process(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(Git, "_call_process", slow_push)
+
+    async def _run():
+        args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+        call = asyncio.create_task(execute_tool("edit_file", args))
+        assert await asyncio.to_thread(pushing.wait, 20)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(_run())
+    assert clone.head.commit.hexsha == before
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "\\lstinline[language=TeX]|50%|",
+        "\\verb[50%[",
+        "\\verb*_50%_",
+        "\\lstinline{50%}",
+        "\\mintinline[breaklines]{tex}|50%|",
+    ],
+)
+def test_percent_in_inline_code_is_not_a_comment(code):
+    sections = parse_sections(f"\\section{{A}}\n{code} \\section{{B}}\nb\n")
+    assert [s["title"] for s in sections] == ["A", "B"]
+
+
+def test_headings_in_the_preamble_are_not_sections():
+    text = (
+        "\\begin{filecontents}{x.tex}\n\\begin{document}\\section{X}\n\\end{filecontents}\n"
+        "\\newcommand{\\results}{\\section{Results}}\n"
+        "\\begin{document}\n\\section{A}\na\n\\end{document}\n"
+    )
+    assert [s["title"] for s in parse_sections(text)] == ["A"]
+
+
+def test_failed_save_puts_local_work_back(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "refs.bib").write_text("my local work")
+    (clone_path / "new.tex").write_text("mine too")
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(IndexFile, "commit", fail)
+    with pytest.raises(OSError, match="disk full"):
+        run("create_file", {"file_path": "new.tex", "content": "x"})
+    assert (clone_path / "refs.bib").read_text() == "my local work"
+    assert (clone_path / "new.tex").read_text() == "mine too"
+    assert Repo(clone_path).git.stash("list") == ""
+
+
+def test_symbolic_link_checked_out_as_a_file_is_not_edited(bare_repo):
+    """Git for Windows writes the link's target into a plain file."""
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    clone.git.config("core.symlinks", "false")
+    (Path(clone.working_dir) / "alias.tex").write_text("main.tex")
+    blob = clone.git.hash_object("-w", "alias.tex")
+    clone.git.update_index("--add", "--cacheinfo", f"120000,{blob},alias.tex")
+    clone.git.commit("--no-gpg-sign", "--no-verify", "-m", "add alias")
+    with pytest.raises(ValueError, match="symbolic link"):
+        run("rewrite_file", {"file_path": "alias.tex", "content": "x"})
+
+
+def test_cache_that_expires_midway_does_not_leave_commits_behind(bare_repo, monkeypatch):
+    """The freshness check ran twice, and the second answer decided whether to fetch."""
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    answers = [False, True]  # stale when the read starts, fresh once it has the lock
+    monkeypatch.setattr(git_ops, "_is_fresh", lambda key: answers.pop(0) if answers else False)
+    clone = _cloned(tmp_path)
+    assert clone.head.commit == clone.active_branch.tracking_branch().commit
+
+
+def test_sync_checks_for_local_changes_off_the_event_loop(bare_repo, monkeypatch):
+    run("list_files", {})
+    threads = []
+
+    def is_dirty(self, *args, **kwargs):
+        threads.append(threading.current_thread())
+        return False
+
+    monkeypatch.setattr(Repo, "is_dirty", is_dirty)
+    assert run("sync_project", {}).startswith("Synced")
+    assert threads and threading.main_thread() not in threads
+
+
+def test_unpushed_edit_survives_the_same_change_made_and_reverted_on_overleaf(bare_repo):
+    tmp_path, bare = bare_repo
+    before = bare.git.show("HEAD:refs.bib") + "\n"
+    run("rewrite_file", {"file_path": "refs.bib", "content": "same\n", "push": False})
+    _collaborator_edits(tmp_path, "refs.bib", "same\n")
+    _collaborator_edits(tmp_path, "refs.bib", before)
+    assert "Pushed 1 commit(s)" in run("push_pending", {})
+    assert bare.git.show("HEAD:refs.bib") == "same"
+
+
+def test_unpushed_edit_that_overleaf_already_has_is_dropped(bare_repo):
+    tmp_path, bare = bare_repo
+    run("rewrite_file", {"file_path": "refs.bib", "content": "same\n", "push": False})
+    _collaborator_edits(tmp_path, "refs.bib", "same\n")
+    assert run("push_pending", {}).startswith("Nothing to push")
+    assert bare.head.commit.message == "collaborator edit"
+
+
+def test_rollback_goes_on_if_a_file_cannot_be_restored(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "refs.bib").write_text("my local work")
+
+    def fail(*args, **kwargs):
+        raise PermissionError("read-only folder")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(tools, "_write", fail)
+        with pytest.raises(PermissionError, match="read-only folder"):
+            run("rewrite_file", {"file_path": "main.tex", "content": "x"})
+    assert (clone_path / "refs.bib").read_text() == "my local work"
+    assert "Hello" in (clone_path / "main.tex").read_text()
+
+    run("create_file", {"file_path": "notes.tex", "content": "notes"})
+    (clone_path / "notes.tex").write_text("my local work")
+    real_write, calls = tools._write, []
+
+    def fail_after_the_first(*args):
+        calls.append(args)
+        if len(calls) > 1:
+            fail()
+        real_write(*args)
+
+    monkeypatch.setattr(tools, "_write", fail_after_the_first)
+    edits = [_edit("main.tex", "Hello", "Bye"), _edit("refs.bib", "Foo", "Baz")]
+    with pytest.raises(PermissionError, match="read-only folder"):
+        run("edit_files", {"edits": edits})
+    assert len(calls) == 3  # both writes, and the restore of main.tex
+    assert (clone_path / "notes.tex").read_text() == "my local work"
+
+
+def test_read_that_waited_for_a_rejected_edit_refreshes(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    real_push, pushing, go_on = tools._push, asyncio.Event(), asyncio.Event()
+
+    async def held_push(*args, **kwargs):
+        pushing.set()
+        await go_on.wait()
+        _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+        return await real_push(*args, **kwargs)
+
+    monkeypatch.setattr(tools, "_push", held_push)
+
+    async def _run() -> tuple[str, str]:
+        edit = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+        writer = asyncio.create_task(execute_tool("edit_file", edit))
+        await pushing.wait()
+        reader = asyncio.create_task(execute_tool("read_file", {"file_path": "refs.bib"}))
+        await asyncio.sleep(0.1)  # it queues for the lock
+        go_on.set()
+        return await writer, await reader
+
+    written, read = asyncio.run(_run())
+    assert written.startswith("Error: Overleaf rejected the push")
+    assert "theirs" in read
+
+
+def test_file_contents_are_loaded_off_the_event_loop(bare_repo, monkeypatch):
+    real_blob, threads = tools._blob, []
+
+    def blob(repo, file):
+        threads.append(threading.current_thread())
+        return real_blob(repo, file)
+
+    monkeypatch.setattr(tools, "_blob", blob)
+    edit = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+    run("edit_file", edit)
+    run("edit_files", {"edits": [_edit("main.tex", "Bye", "Hello")]})
+    run("create_file", {"file_path": "a.tex", "content": "a"})
+    run("rewrite_file", {"file_path": "a.tex", "content": "b"})
+    run("delete_file", {"file_path": "a.tex", "dry_run": True})
+    assert len(threads) >= 5 and threading.main_thread() not in threads
+
+
+@pytest.mark.parametrize("unpushed", [True, False])
+def test_automatic_stash_setting_leaves_no_conflict_markers(bare_repo, unpushed):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    if unpushed:
+        run("create_file", {"file_path": "mine.tex", "content": "mine", "push": False})
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    clone.git.config("rebase.autoStash", "true")
+    clone.git.config("merge.autoStash", "true")
+    (Path(clone.working_dir) / "refs.bib").write_text("uncommitted\n", newline="\n")
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    git_ops._LAST_PULL.clear()
+    result = run("read_file", {"file_path": "refs.bib"})
+    assert "theirs" in result and "<<<<" not in result
+    assert clone.git.show("stash@{0}:refs.bib") == "uncommitted"
+
+
+def test_unreadable_file_does_not_hide_local_work(bare_repo, monkeypatch):
+    """Windows programs can lock a file that Git just had access to."""
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "refs.bib").write_text("my local work")
+    real_read = Path.read_bytes
+
+    def read_bytes(self):
+        if self.name == "main.tex":
+            raise PermissionError("locked")
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    with pytest.raises(PermissionError, match="locked"):
+        run("rewrite_file", {"file_path": "main.tex", "content": "x"})
+    assert (clone_path / "refs.bib").read_text() == "my local work"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("read_file", {"file_path": "main.tex", "max_bytes": 1000}),
+        ("get_sections", {"file_path": "main.tex"}),
+        ("get_section_content", {"file_path": "main.tex", "section_title": "Methods"}),
+        ("status_summary", {}),
+    ],
+)
+def test_files_are_read_off_the_event_loop(bare_repo, monkeypatch, tool, args):
+    run("list_files", {})
+    real_open, threads = Path.open, []
+
+    def spy(self, *args, **kwargs):
+        if self.suffix == ".tex":
+            threads.append(threading.current_thread())
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy)
+    assert not run(tool, args).startswith("Error")
+    assert threads and threading.main_thread() not in threads
+
+
+@pytest.mark.parametrize("unpushed", [True, False])
+def test_ignored_file_is_stashed_before_overleaf_replaces_it(bare_repo, unpushed):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    if unpushed:
+        run("create_file", {"file_path": "mine.tex", "content": "mine", "push": False})
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    (Path(clone.git_dir) / "info" / "exclude").write_text("draft.tex\n")
+    (Path(clone.working_dir) / "draft.tex").write_text("my draft")
+    _collaborator_edits(tmp_path, "draft.tex", "theirs\n")
+    git_ops._LAST_PULL.clear()
+    result = run("read_file", {"file_path": "draft.tex"})
+    assert "theirs" in result and "git stash" in result
+    assert "my draft" in clone.git.stash("show", "-p", "--include-untracked")
+
+
+def test_missing_email_is_filled_in(bare_repo, monkeypatch):
+    """Git needs both, or replaying commits can fail."""
+    tmp_path, _ = bare_repo
+    real_reader = Repo.config_reader  # leave out the settings of whoever runs the tests
+    monkeypatch.setattr(Repo, "config_reader", lambda self, *_: real_reader(self, "repository"))
+    monkeypatch.delenv("OVERLEAF_GIT_AUTHOR_EMAIL", raising=False)
+    clone = _cloned(tmp_path)
+    clone.git.config("user.name", "Ada")
+    clone.git.config("--unset", "user.email")
+    git_ops._LAST_PULL.clear()
+    run("list_files", {})
+    assert clone.git.config("--local", "user.name") == "Ada"
+    assert clone.git.config("--local", "user.email") == "mcp@overleaf.local"
+
+
+def test_main_document_with_an_unusual_begin(bare_repo):
+    text = "\\input{preamble}\n\\begin {document}\n\\section{Only}\n\\end {document}\n"
+    run("rewrite_file", {"file_path": "main.tex", "content": text})
+    result = run("status_summary", {})
+    assert "Main document: main.tex" in result and "Only" in result
+
+
+def test_cancelled_read_closes_its_file_before_the_lock_is_released(bare_repo, monkeypatch):
+    run("list_files", {})
+    real_open, opened, done = Path.open, threading.Event(), []
+
+    def slow_open(self, *args, **kwargs):
+        if self.name == "main.tex":
+            opened.set()
+            time.sleep(0.3)
+            done.append(True)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", slow_open)
+
+    async def _run():
+        call = asyncio.create_task(execute_tool("get_sections", {"file_path": "main.tex"}))
+        assert await asyncio.to_thread(opened.wait, 20)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert done == [True]
+
+    asyncio.run(_run())
+
+
+def test_killed_write_leaves_the_old_file(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    path = Path(_cloned(tmp_path).working_dir) / "main.tex"
+    before = path.read_bytes()
+
+    class Killed(BaseException):
+        """Like a kill, it skips the rollback."""
+
+    def write_half(self, data):
+        with self.open("wb") as file:
+            file.write(data[: len(data) // 2])
+        raise Killed
+
+    monkeypatch.setattr(Path, "write_bytes", write_half)
+    with pytest.raises(Killed):
+        run("rewrite_file", {"file_path": "main.tex", "content": "new text"})
+    assert path.read_bytes() == before
+
+
+def test_paths_use_forward_slashes(bare_repo):
+    run("delete_file", {"file_path": "main.tex"})
+    text = "\\documentclass{article}"
+    run("create_file", {"file_path": "chapters/a.tex", "content": text})
+    assert "chapters/a.tex" in run("list_files", {})
+    assert "Main document: chapters/a.tex" in run("status_summary", {})
+
+
+def test_reads_share_the_lock_between_servers_but_not_with_an_edit(tmp_path):
+    first, second = (os.open(tmp_path / "x.lock", os.O_RDWR | os.O_CREAT) for _ in range(2))
+    try:
+        assert git_ops._try_lock(first, shared=True)
+        assert git_ops._try_lock(second, shared=True)
+        git_ops._unlock(second)
+        os.close(second)
+        second = os.open(tmp_path / "x.lock", os.O_RDWR)
+        assert not git_ops._try_lock(second, shared=False)
+        git_ops._unlock(first)
+        os.close(first)
+        first = os.open(tmp_path / "x.lock", os.O_RDWR)
+        assert git_ops._try_lock(second, shared=False)
+        assert not git_ops._try_lock(first, shared=True)
+        git_ops._unlock(second)
+    finally:
+        os.close(first)
+        os.close(second)
+
+
+def test_waiting_out_a_cancelled_call_is_not_a_busy_loop(monkeypatch):
+    real_wait, waits = asyncio.wait, []
+
+    async def wait(*args, **kwargs):
+        waits.append(args)
+        return await real_wait(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
+    done = []
+
+    async def step():
+        await asyncio.sleep(0.3)
+        done.append(True)
+
+    async def _run():
+        with anyio.move_on_after(0.05):  # this is how MCP cancels a call
+            await git_ops.to_the_end(step())
+
+    asyncio.run(_run())
+    assert done == [True] and len(waits) <= 2
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_failed_call_still_says_where_unsaved_work_went(bare_repo, conflict):
+    """The next call finds nothing left to report."""
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    if conflict:
+        run("rewrite_file", {"file_path": "refs.bib", "content": "mine", "push": False})
+    else:
+        (Path(clone.working_dir) / "refs.bib").write_text("mine")
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    with pytest.raises(RuntimeError, match="escapes repository root") as error:
+        run("rewrite_file", {"file_path": "../x", "content": "x"})
+    assert ("overleaf-mcp-unpushed-" if conflict else "git stash") in str(error.value)
+
+
+def test_rejected_edit_that_cannot_be_undone_says_so(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    _before_push(monkeypatch, lambda: _collaborator_edits(tmp_path, "refs.bib", "theirs\n"))
+    _fail_git(monkeypatch, "reset", "--keep")
+    result = run("rewrite_file", {"file_path": "main.tex", "content": "x"})
+    assert result.startswith("Error: Overleaf rejected the push, and undoing")
+    assert "do not repeat it" in result and "index.lock" in result
+
+
+def test_failed_save_that_cannot_put_local_work_back_says_so(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    (Path(clone.working_dir) / "refs.bib").write_text("my local work")
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(IndexFile, "commit", fail)
+    _fail_git(monkeypatch, "stash", "pop")
+    with pytest.raises(RuntimeError, match=r"(?s)disk full.*git stash"):
+        run("rewrite_file", {"file_path": "main.tex", "content": "x"})
+
+
+def test_failed_refresh_that_cannot_put_local_work_back_says_so(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    (Path(clone.working_dir) / "refs.bib").write_text("my local work")
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    git_ops._LAST_PULL.clear()
+
+    def fail(repo):
+        raise GitCommandError("merge", 1, b"something else")
+
+    monkeypatch.setattr(git_ops, "_update", fail)
+    _fail_git(monkeypatch, "stash", "pop")
+    result = run("list_files", {})
+    assert "something else" in result and "git stash" in result
+
+
+@pytest.mark.parametrize("tool", ["sync_project", "push_pending"])
+def test_replacing_a_damaged_clone_is_reported(bare_repo, tool):
+    tmp_path, _ = bare_repo
+    clone = _cloned(tmp_path)
+    run("create_file", {"file_path": "mine.tex", "content": "mine", "push": False})
+    (Path(clone.git_dir) / "HEAD").unlink()
+    result = run(tool, {})
+    assert "damaged" in result and f"{PROJECT_ID}.broken-" in result
+    assert "damaged" not in run("list_files", {})

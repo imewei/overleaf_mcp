@@ -19,6 +19,8 @@ No MCP protocol knowledge lives here — that stays in ``tools.py`` and
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -29,12 +31,13 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import anyio
 from git import GitCommandError, InvalidGitRepositoryError, Repo
 
 from .config import ProjectConfig, TEMP_DIR
@@ -269,6 +272,8 @@ class _RWLock:
                 self._writer = True
             finally:
                 self._writers_pending -= 1
+                # If cancelled here, readers that queued behind this writer must go on.
+                self._cond.notify_all()
         try:
             yield
         finally:
@@ -289,13 +294,12 @@ def _rwlock_for(project_id: str) -> _RWLock:
 def _try_lock(fd: int, *, shared: bool) -> bool:
     """Try to lock an open file against other processes. The OS frees it if we die."""
     if sys.platform == "win32":
-        # shortcut: msvcrt has no shared locks, so reads there can overlap another
-        # server's write; use LockFileEx if that ever garbles a read.
-        if not shared:
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            except OSError:
-                return False
+        # msvcrt.locking() has no shared locks. Flags: 1 = don't wait, 2 = exclusive.
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+        overlapped = ctypes.create_string_buffer(32)  # an empty OVERLAPPED: lock from byte 0
+        flags = 1 if shared else 1 | 2
+        if not ctypes.windll.kernel32.LockFileEx(handle, flags, 0, 1, 0, overlapped):
+            return False
     else:
         try:
             fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
@@ -307,7 +311,7 @@ def _try_lock(fd: int, *, shared: bool) -> bool:
 
 
 def _unlock(fd: int) -> None:
-    """Release an exclusive :func:`_try_lock` at once; Windows may delay it after a close."""
+    """Release :func:`_try_lock` at once; Windows may delay it after a close."""
     if sys.platform == "win32":
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
@@ -338,8 +342,7 @@ async def project_lock(project_id: str, *, shared: bool = False) -> AsyncIterato
             try:
                 yield
             finally:
-                if not shared:
-                    _unlock(fd)
+                _unlock(fd)
         finally:
             os.close(fd)
 
@@ -464,6 +467,37 @@ def _open_repo(repo_path: Path) -> Repo:
     return repo
 
 
+def _prepare(project: ProjectConfig) -> tuple[Repo | None, str]:
+    """Open the clone ready for a fetch, or return None if there is none to use.
+
+    Also returns a note if there was one, but it was damaged and had to be set aside.
+    """
+    repo_path = get_repo_path(project.project_id)
+    if not repo_path.exists():
+        return None, ""
+    try:
+        repo = _open_repo(repo_path)
+    except InvalidGitRepositoryError:
+        aside = repo_path.with_name(f"{repo_path.name}.broken-{time.time_ns()}")
+        logger.warning("clone %s is not a Git repository; moved to %s", repo_path, aside.name)
+        # Ends the Git processes of earlier calls: Windows can't rename a folder in use.
+        gc.collect()
+        repo_path.rename(aside)
+        if not any(aside.iterdir()):
+            return None, ""
+        return None, (
+            f"the local copy was damaged, so it was moved to {aside} and downloaded again. "
+            "Edits that were not pushed are only there"
+        )
+    # Belt-and-braces for clones predating this change: stamp on every open.
+    # Writes nothing if user.name and user.email are already set.
+    config_git_user(repo)
+    git_url = _build_git_url(project)
+    if repo.remotes.origin.url != git_url:
+        repo.remotes.origin.set_url(git_url)
+    return repo, ""
+
+
 def _still_cloning(project_id: str) -> str:
     return (
         f"Project '{project_id}' is still being downloaded for the first time. "
@@ -486,9 +520,9 @@ def _clone(git_url: str, repo_path: Path) -> Repo:
         try:
             if repo_path.exists():  # that clone finished just now
                 return Repo(repo_path)
-            for leftover in parent.glob(f".{name}-*"):  # its server was killed
+            for leftover in parent.glob(f".{name}.cloning-*"):  # its server was killed
                 shutil.rmtree(leftover, ignore_errors=True)
-            temporary = Path(tempfile.mkdtemp(prefix=f".{name}-", dir=parent))
+            temporary = Path(tempfile.mkdtemp(prefix=f".{name}.cloning-", dir=parent))
             try:
                 repo = Repo.clone_from(git_url, temporary, **_shallow_clone_kwargs())
                 config_git_user(repo)
@@ -521,18 +555,20 @@ def _integrate(project: ProjectConfig, repo: Repo, fetched_at: float) -> Repo:
     if not _at_upstream(repo):
         try:
             _update(repo)
-        except GitCommandError as e:
+        except GitCommandError:
             stashed = _stash_leftovers(repo)
-            if not stashed:
-                raise StaleRepoWarning(_redact_url(str(e).strip())) from e
             try:
-                _update(repo)
+                _update(repo)  # even if nothing was stashed: unstaging may have been enough
             except GitCommandError as final:  # something else is wrong, so put them back
-                with suppress(GitCommandError):
-                    repo.git.stash("pop", "--index")
-                raise StaleRepoWarning(_redact_url(str(final).strip())) from final
+                reason = _redact_url(str(final).strip())
+                if stashed:
+                    try:
+                        repo.git.stash("pop", "--index")
+                    except GitCommandError:
+                        reason += f". Also, {stashed}"
+                raise StaleRepoWarning(reason) from final
             except StaleRepoWarning as w:
-                raise StaleRepoWarning(f"{w}. Also, {stashed}") from w
+                raise StaleRepoWarning(f"{w}. Also, {stashed}" if stashed else str(w)) from w
     _LAST_PULL[_pull_cache_key(project)] = fetched_at
     if stashed:
         raise LocalChangesStashed(stashed)
@@ -542,42 +578,65 @@ def _integrate(project: ProjectConfig, repo: Repo, fetched_at: float) -> Repo:
 def _update(repo: Repo) -> None:
     """Fast-forward, or replay unpushed commits if that can't be done."""
     try:
-        repo.git.merge("--ff-only", "@{upstream}")
+        # An automatic stash can end in conflict markers without an error.
+        repo.git.merge("--ff-only", "--no-autostash", "--no-overwrite-ignore", "@{upstream}")
     except GitCommandError as e:
-        if "Not possible to fast-forward" not in str(e):
+        # A rebase has no such option: it would overwrite ignored files.
+        if "Not possible to fast-forward" not in str(e) or _untracked_in_the_way(repo):
             raise
         _replay_unpushed(repo)
 
 
 def _stash_leftovers(repo: Repo) -> str:
-    """Stash uncommitted changes that are in the way and return a note, or "" if none are.
+    """Stash uncommitted changes and untracked files that block an update.
+
+    Returns a note, or "" if there was nothing to stash.
 
     A server killed between writing and committing leaves them. No tool can
     discard them, so the project would never refresh again.
     """
     try:
-        incoming = repo.git.diff("--name-only", "-z", "HEAD...@{upstream}").split("\0")
-        paths = [path for path in repo.git.diff("--name-only", "-z", "HEAD").split("\0") if path]
-        # An untracked file is in the way only if Overleaf has the same path, or
-        # a file where it has a folder, or the reverse.
-        paths += [
-            path
-            for path in repo.untracked_files
-            if any(
-                f"{path}/".startswith(f"{i}/") or i.startswith(f"{path}/") for i in incoming if i
-            )
-        ]
-        if not paths:
-            return ""
-        message = "overleaf-mcp leftovers"
-        # Literal: a file name may contain Git's wildcard characters.
-        repo.git(literal_pathspecs=True).stash(
-            "push", "--include-untracked", "--message", message, "--", *paths
-        )
+        return _stash(repo, _uncommitted(repo) + _untracked_in_the_way(repo))
     except GitCommandError as e:
         raise StaleRepoWarning(_redact_url(str(e).strip())) from e
+
+
+def _untracked_in_the_way(repo: Repo) -> list[str]:
+    """Return untracked files, ignored ones too, that block what the last fetch brought in.
+
+    One does only if Overleaf has the same path, or a file where it has a
+    folder, or the reverse.
+    """
+    incoming = repo.git.diff("--name-only", "-z", "HEAD...@{upstream}").split("\0")
+    return [
+        path
+        for path in repo.git.ls_files("--others", "-z").split("\0")
+        if path
+        and any(f"{path}/".startswith(f"{i}/") or i.startswith(f"{path}/") for i in incoming if i)
+    ]
+
+
+def _uncommitted(repo: Repo) -> list[str]:
+    """Return the changed tracked files, after unstaging everything.
+
+    ``git stash`` fails on a file that is staged but unchanged on disk. Only a
+    rollback that was cut short leaves one, so its staged text is not kept.
+    """
+    repo.git.reset("--quiet")
+    return [path for path in repo.git.diff("--name-only", "-z", "HEAD").split("\0") if path]
+
+
+def _stash(repo: Repo, paths: list[str]) -> str:
+    """Move uncommitted changes to these files to ``git stash`` and return a note about it."""
+    if not paths:
+        return ""
+    # Literal: a file name may contain Git's wildcard characters. --all: also if ignored.
+    repo.git(literal_pathspecs=True).stash(
+        "push", "--all", "--message", "overleaf-mcp leftovers", "--", *paths
+    )
+    logger.warning("stashed uncommitted changes in %s: %s", repo.working_dir, ", ".join(paths))
     return (
-        "uncommitted changes in the local copy blocked the update, so they were moved to "
+        "uncommitted changes in the local copy were in the way, so they were moved to "
         f"'git stash' in {repo.working_dir}. They are NOT on Overleaf"
     )
 
@@ -590,7 +649,9 @@ def _replay_unpushed(repo: Repo) -> None:
     If the replay conflicts, the commits are kept on a branch instead.
     """
     try:
-        repo.git.rebase("--no-gpg-sign", "@{upstream}")  # signing could prompt and hang
+        # Signing could prompt and hang. Without --reapply-cherry-picks, Git drops a commit
+        # if someone made the same change on Overleaf, even if it was reverted there.
+        repo.git.rebase("--no-gpg-sign", "--no-autostash", "--reapply-cherry-picks", "@{upstream}")
     except GitCommandError:
         conflicted = repo.git.diff("--name-only", "--diff-filter=U")
         with suppress(GitCommandError):  # it never started, e.g. uncommitted changes
@@ -623,8 +684,8 @@ def ensure_repo(
     * Pull failures on an existing clone are raised as ``StaleRepoWarning``
       (permanent) or :class:`_TransientPullError` (one retry advised) —
       caller decides whether to serve stale data with a warning or abort.
-    * ``_fetch_only`` leaves HEAD and the files alone, so :func:`refresh_repo`
-      can move them once the part that may time out is over.
+    * ``_fetch_only`` changes nothing in an existing clone but what Git fetched:
+      :func:`refresh_repo` does the rest, before and after the part that may time out.
 
     The ``_retry_sync`` kwarg controls whether the one-shot transient retry
     runs inline (default, ``time.sleep`` in the same thread) or is deferred
@@ -644,14 +705,12 @@ def ensure_repo(
     git_url = _build_git_url(project)
     cache_key = _pull_cache_key(project)
 
-    repo: Repo | None = None
-    if repo_path.exists():
-        try:
-            repo = _open_repo(repo_path)
-        except InvalidGitRepositoryError:
-            aside = repo_path.with_name(f"{repo_path.name}.broken-{time.time_ns()}")
-            logger.warning("clone %s is not a Git repository; moved to %s", repo_path, aside.name)
-            repo_path.rename(aside)
+    if not _fetch_only:
+        repo, _ = _prepare(project)
+    elif repo_path.exists():
+        repo = Repo(repo_path)
+    else:
+        repo = None
 
     if repo is None:
         # Cold start — no way to avoid the network. Clone synchronously.
@@ -668,13 +727,7 @@ def ensure_repo(
         _LAST_PULL[cache_key] = time.monotonic()
         return repo
 
-    # Belt-and-braces for clones predating this change: stamp on every open.
-    # Idempotent fast path returns immediately if user.name is already set.
-    config_git_user(repo)
     origin = repo.remotes.origin
-    if origin.url != git_url:
-        origin.set_url(git_url)
-
     now = time.monotonic()
     last = _LAST_PULL.get(cache_key)
     age = (now - last) if last is not None else float("inf")
@@ -738,33 +791,41 @@ def ensure_repo(
 
 
 async def refresh_repo(project: ProjectConfig, *, force_pull: bool) -> Repo:
-    """Run :func:`ensure_repo` in two steps: fetch, then move the clone.
+    """Run :func:`ensure_repo` in steps: repair the clone, fetch, then move the clone.
 
     Only the fetch may time out. A timed-out thread is abandoned, not stopped, and
     would go on changing the clone after the lock is released.
     """
+    repo, note = await run_local(_prepare, project)
+    if repo and not force_pull and _is_fresh(_pull_cache_key(project)):
+        return repo
     fetched_at = time.monotonic()
-    fetches = get_repo_path(project.project_id).exists() and (
-        force_pull or not _is_fresh(_pull_cache_key(project))
-    )
     repo = await _run_blocking(
-        ensure_repo, project, force_pull=force_pull, _retry_sync=False, _fetch_only=True
+        ensure_repo, project, force_pull=True, _retry_sync=False, _fetch_only=True
     )
-    return await run_local(_integrate, project, repo, fetched_at) if fetches else repo
+    repo = await run_local(_integrate, project, repo, fetched_at)
+    if note:
+        raise LocalChangesStashed(note)
+    return repo
 
 
 async def run_local(fn: Callable[..., _T], *args: Any) -> _T:
-    """Run a local Git step that changes the clone, always to the end.
+    """Run a blocking local step in a thread, always to the end and without a timeout."""
+    return await to_the_end(asyncio.to_thread(fn, *args))
 
-    It gets no timeout, and if the client cancels the call, the cancellation waits:
-    the caller's lock must not be released while the thread still works.
+
+async def to_the_end(step: Coroutine[Any, Any, _T]) -> _T:
+    """Await *step*; if the client cancels the call, the cancellation waits for it.
+
+    The caller's lock must not be released while the step still works.
     """
-    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    work = asyncio.ensure_future(step)
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
         while not work.done():
-            with suppress(asyncio.CancelledError):
+            # Unshielded, a cancelled anyio scope cancels every wait at once: a busy loop.
+            with suppress(asyncio.CancelledError), anyio.CancelScope(shield=True):
                 await asyncio.wait({work})
         raise
 
@@ -791,14 +852,18 @@ async def _run_blocking(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
             asyncio.to_thread(fn, *args, **kwargs),
             timeout=_git_timeout(),
         )
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
         logger.warning(
             "blocking op %s exceeded %ss ceiling — underlying thread may "
             "still be running until GIT_HTTP_LOW_SPEED_TIME expires",
             getattr(fn, "__qualname__", repr(fn)),
             _git_timeout(),
         )
-        raise
+        if str(e):  # fn's own message, e.g. from _clone
+            raise
+        raise asyncio.TimeoutError(
+            f"Git did not finish within {_git_timeout():g} s (OVERLEAF_GIT_TIMEOUT)"
+        ) from None
 
 
 @dataclass
@@ -841,11 +906,16 @@ class ToolContext:
         out = result
         if self.warnings:
             out += "\n\n" + "\n".join(self.warnings)
-        if os.environ.get("OVERLEAF_STRUCTURED") == "1":
-            ok = not result.startswith(ERROR_PREFIXES) and not self.warnings
-            envelope = {"ok": ok, "warnings": self.warnings}
-            out += f"\n\n<mcp-envelope>{json.dumps(envelope)}</mcp-envelope>"
-        return out
+        return add_envelope(out, self.warnings)
+
+
+def add_envelope(text: str, warnings: list[str], *, failed: bool = False) -> str:
+    """Append the JSON envelope described in :meth:`ToolContext.wrap`, if it is on."""
+    if os.environ.get("OVERLEAF_STRUCTURED") != "1":
+        return text
+    ok = not (failed or text.startswith(ERROR_PREFIXES) or warnings)
+    envelope = json.dumps({"ok": ok, "warnings": warnings})
+    return f"{text}\n\n<mcp-envelope>{envelope}</mcp-envelope>"
 
 
 async def _refresh_once(
@@ -982,6 +1052,7 @@ async def acquire_project(
     timing_on = os.environ.get("OVERLEAF_TIMING") == "1"
     started = time.monotonic() if timing_on else 0.0
     stale = False
+    warnings: list[str] = []
 
     try:
         # Checked before locking: a stale reader must queue only once, for the refresh.
@@ -993,8 +1064,10 @@ async def acquire_project(
             and repo_path.exists()
         ):
             async with project_lock(project.project_id, shared=True):
-                yield ToolContext(repo=await _run_blocking(Repo, repo_path))
-                return
+                # Again: the edit it waited for may have found out that Overleaf changed.
+                if _is_fresh(_pull_cache_key(project)):
+                    yield ToolContext(repo=await _run_blocking(Repo, repo_path))
+                    return
 
         # --- First refresh attempt under exclusive lock ---
         async with project_lock(project.project_id):
@@ -1049,6 +1122,11 @@ async def acquire_project(
         assert repo is not None  # nosec B101
         async with project_lock(project.project_id, shared=True):
             yield ToolContext(repo=repo, warnings=warnings)
+    except Exception as e:
+        if not warnings:
+            raise
+        # The next call won't repeat them: they may say where unsaved work went.
+        raise RuntimeError("\n\n".join([str(e), *warnings])) from e
     finally:
         if timing_on:
             elapsed_ms = (time.monotonic() - started) * 1000.0
@@ -1056,7 +1134,7 @@ async def acquire_project(
 
 
 def config_git_user(repo: Repo) -> None:
-    """Configure git user.name/user.email if not already set on the repo.
+    """Configure git user.name and user.email, each if not already set on the repo.
 
     We catch the narrow set of errors GitPython raises when the key is
     missing from the config — ConfigParser's NoSectionError/NoOptionError.
@@ -1065,15 +1143,13 @@ def config_git_user(repo: Repo) -> None:
     """
     from configparser import NoOptionError, NoSectionError
 
-    try:
-        repo.config_reader().get_value("user", "name")
-        return  # already set, nothing to do
-    except (NoOptionError, NoSectionError):
-        pass  # expected on fresh clones — fall through to set it
-
-    name = os.environ.get("OVERLEAF_GIT_AUTHOR_NAME", "Overleaf MCP")
-    email = os.environ.get("OVERLEAF_GIT_AUTHOR_EMAIL", "mcp@overleaf.local")
-
-    with repo.config_writer() as config:
-        config.set_value("user", "name", name)
-        config.set_value("user", "email", email)
+    reader = repo.config_reader()
+    for key, variable, default in (
+        ("name", "OVERLEAF_GIT_AUTHOR_NAME", "Overleaf MCP"),
+        ("email", "OVERLEAF_GIT_AUTHOR_EMAIL", "mcp@overleaf.local"),
+    ):
+        try:
+            reader.get_value("user", key)
+        except (NoOptionError, NoSectionError):  # expected on fresh clones
+            with repo.config_writer() as config:
+                config.set_value("user", key, os.environ.get(variable, default))

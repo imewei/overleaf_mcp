@@ -14,6 +14,7 @@ pipe plumbing that isn't worth ~8 LOC of transport code. Instead we:
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from fastmcp import Client
@@ -104,3 +105,67 @@ def test_error_text_is_flagged_and_unchanged(
     result = asyncio.run(_run())
     assert (result.is_error, result.content[0].text) == (is_error, text)
     assert text.startswith(git_ops.ERROR_PREFIXES) is is_error
+
+
+@pytest.mark.parametrize(
+    ("text", "ok", "warnings"),
+    [
+        ("Synced project 'p'", True, []),
+        ("Synced project 'p'\n\n⚠ changes were stashed", False, ["⚠ changes were stashed"]),
+        ("Error syncing: offline", False, []),
+    ],
+)
+def test_every_reply_has_one_envelope(
+    monkeypatch: pytest.MonkeyPatch, text: str, ok: bool, warnings: list[str]
+):
+    """sync_project, list_projects and create_project don't use ToolContext.wrap()."""
+    monkeypatch.setenv("OVERLEAF_STRUCTURED", "1")
+    wrapped = git_ops.add_envelope(text, warnings)
+
+    async def _run(reply: str) -> str:
+        async def fake_call(self, context, call_next):
+            return server.ToolResult(content=reply)
+
+        inner = type("_Fake", (server.Middleware,), {"on_call_tool": fake_call})()
+        monkeypatch.setattr(server.mcp, "middleware", [finish, inner])
+        async with Client(server.mcp) as client:
+            result = await client.call_tool("list_projects", {}, raise_on_error=False)
+        return result.content[0].text
+
+    finish = server._FinishReply()
+    expected = json.dumps({"ok": ok, "warnings": warnings})
+    assert wrapped == f"{text}\n\n<mcp-envelope>{expected}</mcp-envelope>"
+    assert asyncio.run(_run(text)) == wrapped
+    assert asyncio.run(_run(wrapped)) == wrapped
+
+
+def test_raised_error_has_an_envelope(monkeypatch: pytest.MonkeyPatch):
+    async def _run() -> str:
+        async with Client(server.mcp) as client:
+            args = {"file_path": "x", "project_id": "..", "git_token": "t"}
+            result = await client.call_tool("read_file", args, raise_on_error=False)
+        assert result.is_error
+        return result.content[0].text
+
+    monkeypatch.delenv("OVERLEAF_STRUCTURED", raising=False)
+    plain = asyncio.run(_run())
+    assert "Invalid project ID" in plain and "envelope" not in plain
+    monkeypatch.setenv("OVERLEAF_STRUCTURED", "1")
+    envelope = '<mcp-envelope>{"ok": false, "warnings": []}</mcp-envelope>'
+    assert asyncio.run(_run()) == f"{plain}\n\n{envelope}"
+
+
+def test_raised_error_keeps_its_warnings_in_the_envelope(monkeypatch: pytest.MonkeyPatch):
+    async def fake_call(self, context, call_next):
+        raise server.ToolError("No such path\n\n⚠ changes were stashed")
+
+    async def _run() -> str:
+        async with Client(server.mcp) as client:
+            result = await client.call_tool("list_projects", {}, raise_on_error=False)
+        return result.content[0].text
+
+    inner = type("_Fake", (server.Middleware,), {"on_call_tool": fake_call})()
+    monkeypatch.setattr(server.mcp, "middleware", [*server.mcp.middleware, inner])
+    monkeypatch.setenv("OVERLEAF_STRUCTURED", "1")
+    envelope = asyncio.run(_run()).split("<mcp-envelope>")[1].removesuffix("</mcp-envelope>")
+    assert json.loads(envelope) == {"ok": False, "warnings": ["⚠ changes were stashed"]}
