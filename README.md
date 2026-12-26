@@ -38,7 +38,7 @@ For the full per-tool parameter reference, see [`docs/API.md`](docs/API.md).
 - **TTL-Cached Pulls**: Read-only tools reuse a fresh local snapshot for `OVERLEAF_PULL_TTL` seconds (default 30s) — an agent exploring a project pays ~1 network round-trip per burst, not per tool call
 - **Reader-Writer Concurrency**: Multiple read tools against the same project run in parallel; writers (commit/push) take exclusive access. Per-project serialization, not global.
 - **Non-Blocking**: All Git/subprocess work runs off the asyncio event loop, so a slow push never stalls the MCP stdio reader
-- **Bounded Hangs**: Every Git op has a hard timeout ceiling (`OVERLEAF_GIT_TIMEOUT`, default 60s) — a wedged connection can no longer freeze the server indefinitely
+- **Bounded Hangs**: Every network operation has a hard timeout ceiling (`OVERLEAF_GIT_TIMEOUT`, default 60s) — a wedged connection can no longer freeze the server indefinitely
 - **Transient-Failure Retry**: Pull failures that look transient (connection reset, HTTP 5xx, DNS blip) get one transparent retry with a short random back-off. Auth/ref errors fail fast (no wasted round-trip).
 - **Visible Staleness**: If a refresh attempt fails but a local snapshot is available, the tool response appends a `⚠ could not refresh from Overleaf: ...` warning instead of silently serving stale data
 - **Opt-In Structured Envelope**: Set `OVERLEAF_STRUCTURED=1` to append `<mcp-envelope>{"ok":bool,"warnings":[...]}</mcp-envelope>` to every tool response — gives agentic clients a reliable parse target. Off by default; plain-text clients unaffected.
@@ -302,7 +302,7 @@ Once configured, you can ask the AI assistant:
 | `OVERLEAF_GIT_AUTHOR_NAME` | `Overleaf MCP` | Git commit author name |
 | `OVERLEAF_GIT_AUTHOR_EMAIL` | `mcp@overleaf.local` | Git commit author email |
 | `OVERLEAF_PULL_TTL` | `30` | Seconds within which a successful pull is considered fresh enough to skip on subsequent read-only tools. Write tools (`edit_file`, `edit_files`, `rewrite_file`, `create_file`, `update_section`, `delete_file`), `push_pending` and `sync_project` always bypass this cache. Set to `0` to pull on every tool call (previous behavior). |
-| `OVERLEAF_GIT_TIMEOUT` | `60` | Hard upper bound (seconds) on any blocking Git operation. Protects against an unresponsive Overleaf endpoint hanging the server. |
+| `OVERLEAF_GIT_TIMEOUT` | `60` | Hard upper bound (seconds) on each fetch, push or clone. Protects against an unresponsive Overleaf endpoint hanging the server. Local steps that change files have no limit; waiting for another server on the same project is limited to three times this. |
 | `OVERLEAF_GIT_URL` | `https://git.overleaf.com` | Base URL for the Overleaf Git endpoint. Override for self-hosted deployments or test fixtures (point at a `file://` bare repo). |
 | `OVERLEAF_SHALLOW_CLONE` | `0` | Set to `1` to use shallow clones (`--depth=N`) for new projects. Dramatically reduces cold-start time and disk usage for multi-GB projects, at the cost of limiting `list_history` to the shallow depth. |
 | `OVERLEAF_SHALLOW_DEPTH` | `1` | Depth for shallow clones. Ignored when `OVERLEAF_SHALLOW_CLONE=0`. |

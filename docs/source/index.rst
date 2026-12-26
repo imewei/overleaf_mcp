@@ -52,7 +52,7 @@ Highlights
 - **Visible staleness** — if a refresh fails but a local snapshot exists,
   the response attaches a warning line instead of silently serving
   stale data.
-- **Bounded hangs** — every Git operation has a hard timeout ceiling
+- **Bounded hangs** — every network operation has a hard timeout ceiling
   (``OVERLEAF_GIT_TIMEOUT``); a wedged connection can't freeze the server.
 - **FastMCP 3.x** — JSON schemas are inferred from ``Annotated`` + ``Field``
   signatures; no hand-written schema code.

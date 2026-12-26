@@ -10,4 +10,4 @@ every tool uses to compose its response.
     :members:
     :undoc-members:
     :show-inheritance:
-    :private-members: _RWLock, _TransientPullError, _redact_url, _run_blocking, _lock_for
+    :private-members: _RWLock, _TransientPullError, _redact_url, _run_blocking

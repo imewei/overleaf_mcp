@@ -63,8 +63,10 @@ Performance and timeouts
 
 .. envvar:: OVERLEAF_GIT_TIMEOUT
 
-    Hard upper bound (seconds) on any blocking Git operation. Default:
-    ``60``. Protects the MCP stdio reader from a wedged connection.
+    Hard upper bound (seconds) on each fetch, push or clone. Default:
+    ``60``. Protects the MCP stdio reader from a wedged connection. Local
+    steps that change files have no limit; waiting for another server on
+    the same project is limited to three times this.
 
 .. envvar:: OVERLEAF_SHALLOW_CLONE
 
@@ -153,7 +155,7 @@ Quick reference
       - Read-tool freshness cache (seconds)
     * - :envvar:`OVERLEAF_GIT_TIMEOUT`
       - ``60``
-      - Hard Git-op ceiling (seconds)
+      - Hard ceiling per fetch, push or clone (seconds)
     * - :envvar:`OVERLEAF_SHALLOW_CLONE`
       - ``0``
       - Enable ``--depth=N`` clones

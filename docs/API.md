@@ -10,7 +10,7 @@ All tools share these common kwargs (each is optional, defaults noted):
 
 | Param | Type | Description |
 |-------|------|-------------|
-| `project_name` | `str \| None` | Project key from `overleaf_config.json`. Uses `defaultProject` if omitted. |
+| `project_name` | `str \| None` | Project key or display name from `overleaf_config.json`. Uses `defaultProject` if omitted. |
 | `git_token` | `str \| None` | Inline git token (bypasses config file). Must be passed **with** `project_id`. |
 | `project_id` | `str \| None` | Inline project ID (bypasses config file). Must be passed **with** `git_token`. |
 | `commit_message` | `str \| None` | Git commit message for write tools. Defaults to an action-specific string. |

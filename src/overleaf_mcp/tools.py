@@ -22,12 +22,13 @@ import base64
 import logging
 import os
 import random
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from git import GitCommandError, PushInfo, Repo
+from git import GitCommandError, InvalidGitRepositoryError, PushInfo, Repo
 from pydantic import Field
 from typing_extensions import TypedDict  # pydantic needs this one before Python 3.12
 
@@ -35,7 +36,6 @@ from .config import ProjectConfig, load_config, resolve_project
 from .git_ops import (
     _LAST_PULL,
     StaleRepoWarning,
-    _lock_for,
     _open_repo,
     _pull_cache_key,
     _redact_url,
@@ -45,7 +45,9 @@ from .git_ops import (
     acquire_project,
     ensure_repo,
     get_repo_path,
+    project_lock,
     refresh_repo,
+    run_local,
     validate_path,
 )
 from .latex import get_section_by_title, parse_sections
@@ -98,8 +100,8 @@ async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str
                 )
             # reset --keep spares uncommitted work but trusts the index's file
             # stats, which GitPython leaves blank; status refreshes them.
-            await _run_blocking(repo.git.status)
-            await _run_blocking(repo.git.reset, "--keep", "HEAD~1")
+            await run_local(repo.git.status)
+            await run_local(repo.git.reset, "--keep", "HEAD~1")
             return (
                 "Error: Overleaf rejected the push, so the change was NOT saved and the "
                 "local commit was undone. The project probably changed on Overleaf: read "
@@ -112,12 +114,48 @@ async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str
             "NOT on Overleaf yet; do not repeat the edit. push_pending or the next "
             f"successful edit will send it. {_redact_url(str(e).strip())}"
         )
+    except asyncio.TimeoutError:
+        return (
+            "Error: committed locally, but the push to Overleaf did not finish in time. It "
+            "may still arrive, so do not repeat the edit. push_pending will send it if not."
+        )
     return None
 
 
 def _write(path: Path, content: str) -> None:
     """Write UTF-8 with LF. Windows defaults to neither, and would garble the project."""
     path.write_text(content, encoding="utf-8", newline="\n")
+
+
+def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg: str) -> None:
+    """Write files (``None`` deletes one) and commit them, or leave everything as it was.
+
+    A change left behind by a failed save would go to Overleaf with the next edit.
+    """
+    root = repo_path.resolve()
+    files = {path: path.relative_to(root).as_posix() for path in changes}
+    originals = {path: path.read_bytes() if path.exists() else None for path in changes}
+    index = repo.index
+    try:
+        for path, content in changes.items():
+            if content is None:
+                index.remove([files[path]])
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write(path, content)
+        if written := [files[path] for path, content in changes.items() if content is not None]:
+            index.add(written)
+        index.commit(msg)
+    except Exception:
+        for path, original in originals.items():
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
+        with suppress(GitCommandError):  # e.g. index.lock; report the first error
+            repo.git.reset("--quiet", "--", *files.values())
+        raise
 
 
 def _project_files(repo_path: Path) -> list[Path]:
@@ -233,11 +271,7 @@ async def create_file(
                 f"No changes were written."
             )
 
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        _write(target_path, content)
-
-        ctx.repo.index.add([file_path])
-        await _run_blocking(ctx.repo.index.commit, msg)
+        await run_local(_commit, ctx.repo, repo_path, {target_path: content}, msg)
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
@@ -719,10 +753,7 @@ async def edit_file(
             )
 
         new_content = content.replace(old_string, new_string, 1)
-        _write(target_path, new_content)
-
-        ctx.repo.index.add([file_path])
-        await _run_blocking(ctx.repo.index.commit, msg)
+        await run_local(_commit, ctx.repo, repo_path, {target_path: new_content}, msg)
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
@@ -779,18 +810,8 @@ async def edit_files(
         if dry_run:
             return ctx.wrap(f"Dry run: would apply {summary}\nNo changes were written.")
 
-        originals = {path: path.read_bytes() for path in contents}
         msg = commit_message or f"Edit {', '.join(files)}"
-        try:
-            for path, content in contents.items():
-                _write(path, content)
-            ctx.repo.index.add(files)
-            await _run_blocking(ctx.repo.index.commit, msg)
-        except Exception:
-            for path, original in originals.items():
-                path.write_bytes(original)
-            ctx.repo.git.reset("--quiet", "--", *files)
-            raise
+        await run_local(_commit, ctx.repo, repo_path, contents, msg)
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
@@ -831,10 +852,7 @@ async def rewrite_file(
                 f"No changes were written."
             )
 
-        _write(target_path, content)
-
-        ctx.repo.index.add([file_path])
-        await _run_blocking(ctx.repo.index.commit, msg)
+        await run_local(_commit, ctx.repo, repo_path, {target_path: content}, msg)
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
@@ -895,10 +913,7 @@ async def update_section(
         rest = content[section["end_pos"] :]
         new_file_content = f"{header}\n{new_content.strip()}\n{rest}"
 
-        _write(target_path, new_file_content)
-
-        ctx.repo.index.add([file_path])
-        await _run_blocking(ctx.repo.index.commit, msg)
+        await run_local(_commit, ctx.repo, repo_path, {target_path: new_file_content}, msg)
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 
@@ -930,10 +945,9 @@ async def sync_project(
     # during the 0.5–1.5 s backoff window.
     project = resolve_project(project_name, git_token, project_id)
     repo_path = get_repo_path(project.project_id)
-    rwlock = _lock_for(project.project_id)
 
     # Pre-flight: cold-clone shortcut + dirty-check, under exclusive.
-    async with rwlock.exclusive():
+    async with project_lock(project.project_id):
         if not repo_path.exists():
             # Cold clone has no transient/retry semantics — clone_from either
             # succeeds or raises GitCommandError. Keep it inside the lock.
@@ -951,6 +965,8 @@ async def sync_project(
             dirty = _open_repo(repo_path).is_dirty()
         except StaleRepoWarning as w:
             return f"Error syncing: {w}"
+        except InvalidGitRepositoryError:
+            dirty = False  # refresh_repo replaces the clone
         if dirty:
             return "Warning: Local changes exist. Commit or discard them before syncing."
 
@@ -962,7 +978,7 @@ async def sync_project(
         ``(success, transient_msg)``. ``success=True`` → refresh
         completed. ``transient_msg`` non-None → transient failure, retry
         advised. StaleRepoWarning / GitCommandError propagate out."""
-        async with rwlock.exclusive():
+        async with project_lock(project.project_id):
             try:
                 await refresh_repo(project, force_pull=True)
                 return True, None
@@ -1054,9 +1070,7 @@ async def delete_file(
                 f"Dry run: would delete '{file_path}' ({size} bytes)\nNo changes were written."
             )
 
-        ctx.repo.index.remove([file_path])
-        target_path.unlink()
-        await _run_blocking(ctx.repo.index.commit, msg)
+        await run_local(_commit, ctx.repo, repo_path, {target_path: None}, msg)
         if push and (error := await _push(ctx.repo, project)):
             return ctx.wrap(error)
 

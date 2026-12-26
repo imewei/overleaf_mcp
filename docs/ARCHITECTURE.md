@@ -91,9 +91,9 @@ back-to-back:
 ### Phase 1 — Refresh (always exclusive)
 
 ```python
-async with rwlock.exclusive():
+async with project_lock(project.project_id):
     try:
-        repo = await _run_blocking(ensure_repo, project, force_pull=...)
+        repo = await refresh_repo(project, force_pull=...)
     except StaleRepoWarning as w:
         repo = Repo(get_repo_path(project.project_id))  # local snapshot
         warnings = [f"⚠ could not refresh from Overleaf: {w}"]
@@ -105,11 +105,15 @@ Why exclusive? Two concurrent pulls race on `.git/HEAD` and `.git/index`
 waits for every active reader to finish, which is why fresh reads skip
 this phase.
 
+The refresh has two steps. The fetch can time out, and then finishes in the
+background, so it changes no files and doesn't move HEAD. The fast-forward (or
+the replay of unpushed commits) is local, has no timeout and always runs to the
+end, even if the client cancels.
+
 ### Phase 2 — Body (read-shared, write-exclusive)
 
 ```python
-body_lock = rwlock.shared() if mode == "read" else rwlock.exclusive()
-async with body_lock:
+async with project_lock(project.project_id, shared=mode == "read"):
     yield ToolContext(repo=repo, warnings=warnings)
 ```
 
@@ -121,6 +125,11 @@ can run concurrently. Write tools mutate both, so they keep the old v1
 The lock is **writer-priority**: a pending writer blocks new readers,
 which prevents reader starvation if a client hammers read tools while a
 write is queued.
+
+The lock also covers **other server processes**. Each Claude session starts its
+own server, and all of them use the same clones, so `project_lock` locks
+`<project_id>.lock` beside the clone too. The operating system frees that lock
+if a server dies. On Windows, reads don't take it.
 
 ### Why is this keyed per-project?
 
@@ -149,7 +158,7 @@ Three layers guard against a wedged connection:
 
 | Layer | Mechanism | Bounds |
 |-------|-----------|--------|
-| 1. asyncio | `asyncio.wait_for` on every blocking call | `OVERLEAF_GIT_TIMEOUT` (default 60s) — bounds **caller latency** |
+| 1. asyncio | `asyncio.wait_for` on fetch, push, clone and history reads | `OVERLEAF_GIT_TIMEOUT` (default 60s) — bounds **caller latency** |
 | 2. libgit | `GIT_HTTP_LOW_SPEED_LIMIT` / `..._TIME` env | git child process self-aborts when throughput drops below the floor (default 1000 B/s for 30s) |
 | 3. retry | one-shot transparent retry on transient patterns | regex on `str(GitCommandError)` — see `_TRANSIENT_PATTERNS` in `git_ops.py` |
 
