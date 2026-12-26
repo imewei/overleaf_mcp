@@ -164,23 +164,22 @@ MCPB bundle notes
 
     overleaf-mcp-<version>.mcpb
     ├── manifest.json           # identity + user_config schema
-    └── server/
-        ├── bootstrap.py        # prepends vendor/ to sys.path, calls main()
-        ├── vendor/             # pip install --target of runtime deps
-        └── overleaf_mcp/       # source tree (copied, not symlinked)
+    ├── pyproject.toml          # dependencies
+    ├── uv.lock                 # their exact versions
+    ├── README.md               # needed to build the package
+    └── src/overleaf_mcp/       # source
 
 What's **not** in the bundle:
 
-- The Python interpreter (host supplies it)
+- Python and the dependencies (Claude Desktop installs them with ``uv``)
 - The ``git`` binary (host supplies it — cross-platform bundling is
   intractable; we depend on the user having ``git`` on ``PATH``)
 - Dev / docs dependencies
 
-What's safe to strip from ``vendor/``: ``__pycache__/``, ``tests/``,
-``docs/``, ``examples/``, ``locale/``, ``*.pyi``. What's **not** safe
-to strip: ``*.dist-info`` — pydantic / fastmcp / mcp all call
-``importlib.metadata.version(pkg)`` at runtime. Regression happened
-before; see ``build-mcpb.sh`` comments.
+Dependencies are not vendored: some are compiled, so a vendored copy only
+starts on the builder's own Python version and platform. ``uv.lock`` is not
+in Git; the script takes yours if there is one and creates it otherwise.
+After building, ``uv run pytest tests/test_mcpb_bundle.py`` starts the bundle.
 
 Debugging tips
 --------------
@@ -202,9 +201,6 @@ Debugging tips
     * - Sections not detected
       - ``latex.py`` regex matches starred variants but requires
         ``{...}`` (not bracketless). Check the source.
-    * - ``import overleaf_mcp`` fails in bundle
-      - ``*.dist-info`` got stripped; rebuild with ``build-mcpb.sh``
-        unmodified
     * - Concurrency regression
       - Grep for ``_rwlock_for``; writer-priority must be preserved
 

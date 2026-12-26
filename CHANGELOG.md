@@ -4,6 +4,32 @@ All notable changes to this project. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning
 follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **The Claude Desktop bundle only started with the Python version it was built
+  with**, on the same kind of computer. It now holds just the source, and Claude
+  Desktop installs Python and the dependencies on first use. The file shrinks
+  from 17 MB to 0.3 MB.
+- **Failed calls looked like successes.** Errors such as "File not found" now
+  carry MCP's error flag. The text is the same, except that "Section not found"
+  now starts with `Error:` and a sync refused because of local changes with
+  `Error syncing:`.
+- Fields left blank in Claude Desktop broke the server: an unset project ID and
+  token were taken for real ones, and an empty config file path made every tool
+  fail.
+- `list_history` with a negative limit returned the whole history.
+
+### Changed
+
+- The server tells clients what it is for and how its tools fit together, and
+  reports its own version instead of FastMCP's.
+- Startup no longer waits for FastMCP's update check, which took up to 2 s when
+  PyPI could not be reached.
+
+---
+
 ## [1.1.3] — 2026-12-25
 
 ### Fixed

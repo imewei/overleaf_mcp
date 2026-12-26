@@ -41,18 +41,17 @@ need byte-identical environments across machines, pin exact versions in
 Install as an MCPB bundle (Claude Desktop)
 -------------------------------------------
 
-For a zero-toolchain install (no ``pip`` involved for the end user):
+One file for macOS, Windows and Linux; users don't need Python:
 
 .. code-block:: bash
 
     # From a cloned repo
     ./mcpb/build-mcpb.sh
-    # → dist/overleaf-mcp-1.1.0.mcpb
+    # → dist/overleaf-mcp-<version>.mcpb
 
-Drag ``dist/overleaf-mcp-<version>.mcpb`` onto Claude Desktop. The
-bundle embeds the Python runtime dependencies (``mcp``, ``fastmcp``,
-``gitpython``, ``pydantic``) but not the Python interpreter or the
-``git`` binary — both must still be on ``PATH``.
+Drag ``dist/overleaf-mcp-<version>.mcpb`` onto Claude Desktop, which
+installs Python and the dependencies itself on first use (this needs a
+network connection). ``git`` must be on ``PATH``.
 
 Claude Desktop stores the Git token in the OS keychain (the ``git_token``
 field in ``manifest.json`` is marked ``sensitive: true``).
