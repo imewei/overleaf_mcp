@@ -241,7 +241,7 @@ Read a text file. Guarded against runaway context usage.
       - ``200000``
       - Truncate output past this length. Clamped to ``[1000, 2000000]``.
 
-When truncated, the response appends ``[file truncated at N bytes]``.
+When truncated, the response appends ``[file truncated at N characters]``.
 For large LaTeX documents, prefer :ref:`tool-get-section-content` —
 it's smaller and avoids the ceiling.
 

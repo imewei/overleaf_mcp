@@ -29,7 +29,7 @@ from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import ToolResult
 
 from . import __version__
-from .git_ops import ERROR_PREFIXES
+from .git_ops import ERROR_PREFIXES, add_envelope
 from .tools import TOOLS
 
 # Clients that load tools on demand see only this and the tool names at first.
@@ -49,19 +49,27 @@ repeated edit_file calls.
 """
 
 
-class _FlagErrors(Middleware):
-    """Mark a tool's error text as an MCP error, so clients don't take it for success."""
+class _FinishReply(Middleware):
+    """Add a missing envelope, and mark error text as an MCP error, not a success."""
 
     async def on_call_tool(
         self,
         context: MiddlewareContext[mt.CallToolRequestParams],
         call_next: CallNext[mt.CallToolRequestParams, ToolResult],
     ) -> ToolResult:
-        result = await call_next(context)
+        try:
+            result = await call_next(context)
+        except ToolError as e:
+            raise ToolError(add_envelope(str(e), [], failed=True)) from e
         block = result.content[0] if result.content else None
-        if isinstance(block, mt.TextContent) and block.text.startswith(ERROR_PREFIXES):
-            raise ToolError(block.text)
-        return result
+        if not isinstance(block, mt.TextContent):
+            return result
+        text = block.text
+        if not text.endswith("</mcp-envelope>"):  # tools that don't use ToolContext.wrap()
+            text = add_envelope(text, [f"⚠ {w}" for w in text.split("\n\n⚠ ")[1:]])
+        if text.startswith(ERROR_PREFIXES):
+            raise ToolError(text)
+        return result if text == block.text else ToolResult(content=text)
 
 
 # MCP server instance. FastMCP's ``@mcp.tool`` decorator reads each
@@ -71,7 +79,7 @@ mcp: FastMCP = FastMCP(
     "overleaf-mcp",
     instructions=_INSTRUCTIONS,
     version=__version__,
-    middleware=[_FlagErrors()],
+    middleware=[_FinishReply()],
 )
 
 # Clients use these hints to auto-approve reads and run them in parallel.

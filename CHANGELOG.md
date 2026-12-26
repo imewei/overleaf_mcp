@@ -8,6 +8,48 @@ follows [SemVer](https://semver.org/).
 
 ### Fixed
 
+- **An edit could publish what a killed server left behind**, such as half of
+  another edit or a file cut off in the middle. Every edit now starts from the
+  last commit. When it saves, uncommitted changes in the local clone go to
+  `git stash`, and the reply says so. Files are replaced in one step, never
+  written halfway.
+- **`delete_file` could delete other files.** A file named like a pattern, such
+  as `*.tex`, took every match with it, and a symbolic link took its target.
+  Edits through symbolic links are now refused.
+- **`update_section` could delete the next section** if its heading was split by
+  a comment, as in `\section%` with `{Title}` on the next line, and everything
+  after `\end {document}` if that was written with a space or comment. If several
+  sections have the given title, it now refuses instead of changing the first.
+- `update_section` took headings inside command definitions in the preamble for
+  sections, and missed headings after a `%` in inline code such as `\lstinline` or `\verb[`.
+- Edits changed every line ending in files with Windows line endings.
+- `edit_file` and `edit_files` missed that `aa` occurs twice in `aaa`, and
+  changed the first. An empty `old_string` is refused.
+- A push that timed out or was cancelled could also send a later edit made with
+  `push=false`.
+- Cloning a project could delete the unfinished download of another one whose ID
+  starts the same way.
+- Cancelling a call at the wrong moment could keep an edit that Overleaf had
+  rejected, or leave the clone being repaired after its lock was released. On
+  Python 3.10 it could also leave a waiting read stuck.
+- On Windows, a read could see another server's edit half done.
+- **An edit that was not pushed yet could disappear** if someone made the same
+  change on Overleaf and then reverted it.
+- A read could show old text without a warning if the cache expired at the wrong
+  moment, or if the read had waited for an edit that Overleaf then rejected.
+- With Git's `rebase.autoStash` or `merge.autoStash` turned on, a refresh could
+  leave conflict markers in a file.
+- A refresh could overwrite an ignored local file that someone had also added on
+  Overleaf. It now goes to `git stash` first.
+- Replaying unpushed commits could fail if Git knew your name but not your email.
+- `status_summary` did not find a main document that starts with `\begin {document}`.
+- Tools held up every other call while they checked or loaded large files.
+- With `OVERLEAF_STRUCTURED=1`, replies of `sync_project`, `list_projects` and
+  `create_project`, and some errors, had no envelope.
+- `get_diff` followed the user's own Git settings for colors and external diff
+  programs, and took a file name for a revision.
+- Clearer errors for timeouts, for folders given as files, and for projects
+  without `projectId` or `gitToken` in the config file.
 - **The Claude Desktop bundle only started with the Python version it was built
   with**, on the same kind of computer. It now holds just the source, and Claude
   Desktop installs Python and the dependencies on first use. The file shrinks

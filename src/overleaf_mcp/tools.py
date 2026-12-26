@@ -22,13 +22,15 @@ import base64
 import logging
 import os
 import random
+import re
+import shutil
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from git import GitCommandError, InvalidGitRepositoryError, PushInfo, Repo
+from git import GitCommandError, InvalidGitRepositoryError, Repo
 from pydantic import Field
 from typing_extensions import TypedDict  # pydantic needs this one before Python 3.12
 
@@ -37,10 +39,13 @@ from .git_ops import (
     _LAST_PULL,
     LocalChangesStashed,
     StaleRepoWarning,
+    ToolContext,
     _open_repo,
     _pull_cache_key,
     _redact_url,
     _RETRY_DELAY_RANGE,
+    _stash,
+    _uncommitted,
     _still_cloning,
     _run_blocking,
     _TransientPullError,
@@ -50,9 +55,10 @@ from .git_ops import (
     project_lock,
     refresh_repo,
     run_local,
+    to_the_end,
     validate_path,
 )
-from .latex import get_section_by_title, parse_sections
+from .latex import DOCUMENT_START, get_section_by_title, parse_sections
 
 logger = logging.getLogger(__name__)
 
@@ -80,19 +86,21 @@ def _decode_msg(msg: str | bytes) -> str:
 async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str | None:
     """Push local commits. Returns an error message, or None on success.
 
-    GitPython's ``push()`` stores a rejection on its result instead of
-    raising, so an unchecked push reports success while the edit is lost.
+    The commit is named, not the branch: a push that timed out goes on in the
+    background and must not pick up a later commit made with ``push=False``.
 
     A rejected commit is undone, so the edit can be retried on the current text,
     unless ``undo`` is false because the caller did not just make it.
     If Overleaf was unreachable it is kept, and the next pull replays it.
     """
+    refspec = f"{repo.head.commit.hexsha}:refs/heads/{repo.active_branch.name}"
     try:
-        result = await _run_blocking(repo.remotes.origin.push)
-        rejected = [i for i in result if i.flags & (PushInfo.REJECTED | PushInfo.REMOTE_REJECTED)]
-        if rejected:
+        await _run_blocking(repo.git.push, "--porcelain", "origin", refspec)
+    except GitCommandError as e:
+        # Git prints "!<tab>from:to<tab>[rejected] (reason)" for a refused commit.
+        if rejected := re.search(r"!\t\S+\t(\[(?:remote )?rejected\].*)", str(e)):
             _LAST_PULL.pop(_pull_cache_key(project), None)  # next read must refresh
-            reason = _redact_url(rejected[0].summary.strip())
+            reason = _redact_url(rejected[1])
             if not undo:
                 return (
                     "Error: Overleaf rejected the push. The commits are kept locally and are "
@@ -100,17 +108,12 @@ async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str
                     "push_pending again. If that fails too, sync_project shows why. "
                     f"{reason}"
                 )
-            # reset --keep spares uncommitted work but trusts the index's file
-            # stats, which GitPython leaves blank; status refreshes them.
-            await run_local(repo.git.status)
-            await run_local(repo.git.reset, "--keep", "HEAD~1")
+            await run_local(_undo_commit, repo)
             return (
                 "Error: Overleaf rejected the push, so the change was NOT saved and the "
                 "local commit was undone. The project probably changed on Overleaf: read "
                 f"the file again, then retry. {reason}"
             )
-        result.raise_if_error()
-    except GitCommandError as e:
         return (
             "Error: committed locally, but the push to Overleaf failed. The change is "
             "NOT on Overleaf yet; do not repeat the edit. push_pending or the next "
@@ -124,42 +127,128 @@ async def _push(repo: Repo, project: ProjectConfig, *, undo: bool = True) -> str
     return None
 
 
-def _write(path: Path, content: str) -> None:
-    """Write UTF-8 with LF. Windows defaults to neither, and would garble the project."""
-    path.write_text(content, encoding="utf-8", newline="\n")
+def _undo_commit(repo: Repo) -> None:
+    # reset --keep spares uncommitted work but trusts the index's file
+    # stats, which GitPython leaves blank; status refreshes them.
+    repo.git.status()
+    repo.git.reset("--keep", "HEAD~1")
 
 
-def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg: str) -> None:
-    """Write files (``None`` deletes one) and commit them, or leave everything as it was.
+def _write(repo_path: Path, path: Path, data: bytes) -> None:
+    """Replace a file in one step, so that a killed server can't leave half of it."""
+    temporary = repo_path / ".git" / "overleaf-mcp.tmp"
+    temporary.write_bytes(data)
+    if path.exists():
+        shutil.copymode(path, temporary)
+    temporary.replace(path)
+
+
+def _blob(repo: Repo, file: str) -> bytes | None:
+    """Return a file's content in the last commit, or None if it isn't there."""
+    try:
+        item = repo.head.commit.tree / file
+    except KeyError:
+        return None
+    if item.mode == 0o120000:  # a plain file on disk if Git can't make links, as on Windows
+        raise ValueError(f"Path '{file}' is a symbolic link; use the real path")
+    return bytes(item.data_stream.read()) if item.type == "blob" else None
+
+
+def _committed(repo: Repo, repo_path: Path, file_path: str) -> tuple[Path, bytes | None]:
+    """Resolve a file to change, and return its content in the last commit.
+
+    The file on disk may hold what a killed edit left behind.
+    """
+    root = repo_path.resolve()
+    path = validate_path(repo_path, file_path)
+    if os.path.normcase(os.path.normpath(root / file_path)) != os.path.normcase(path):
+        raise ValueError(f"Path '{file_path}' is or contains a symbolic link; use the real path")
+    return path, _blob(repo, path.relative_to(root).as_posix())
+
+
+def _lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _splice(content: str, start: int, end: int, new: str) -> str:
+    """Replace ``_lf(content)[start:end]``, keeping every other line ending as it is."""
+    new = _lf(new)
+    if "\r" not in content:
+        return content[:start] + new + content[end:]
+    units = re.findall(r"\r\n|.", content, re.DOTALL)  # one per character of _lf(content)
+    ending = next(u for u in units if u in ("\r\n", "\r", "\n"))
+    return "".join(units[:start]) + new.replace("\n", ending) + "".join(units[end:])
+
+
+def _commit(repo: Repo, repo_path: Path, changes: Mapping[Path, str | None], msg: str) -> str:
+    """Write files (``None`` deletes one) and commit them, or leave them as they were.
 
     A change left behind by a failed save would go to Overleaf with the next edit.
+    So would one left by a killed server or made by hand: those are stashed first,
+    and the returned note says so.
     """
     root = repo_path.resolve()
     files = {path: path.relative_to(root).as_posix() for path in changes}
-    originals = {path: path.read_bytes() if path.exists() else None for path in changes}
+    untracked = [f for path, f in files.items() if path.is_file() and _blob(repo, f) is None]
+    note = _stash(repo, _uncommitted(repo) + untracked)
+    originals: dict[Path, bytes | None] = {}
     index = repo.index
     head = repo.head.commit.hexsha
     try:
+        for path in changes:
+            originals[path] = path.read_bytes() if path.exists() else None
         for path, content in changes.items():
             if content is None:
-                index.remove([files[path]])
+                index.remove([f":(literal){files[path]}"])  # '*.tex' is a valid name
                 path.unlink()
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                _write(path, content)
+                _write(root, path, content.encode())
         if written := [files[path] for path, content in changes.items() if content is not None]:
             index.add(written)
         index.commit(msg)
     except Exception:
         for path, original in originals.items():
-            if original is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(original)
+            with suppress(OSError):  # the disk may refuse again; do the rest anyway
+                if original is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != original:
+                    _write(root, path, original)
         with suppress(GitCommandError):  # e.g. index.lock; report the first error
             repo.git.reset("--quiet", "--soft", head)  # a post-commit hook fails after the commit
-            repo.git.reset("--quiet", "--", *files.values())
+            repo.git(literal_pathspecs=True).reset("--quiet", "--", *files.values())
+            if note:  # the caller gets the error, not the note, so put the changes back
+                repo.git.stash("pop")
         raise
+    return note
+
+
+async def _save(
+    ctx: ToolContext,
+    project: ProjectConfig,
+    changes: Mapping[Path, str | None],
+    msg: str,
+    push: bool,
+) -> str | None:
+    """Commit and maybe push. Returns an error message, or None on success.
+
+    Run it with :func:`to_the_end`: a cancelled edit must be either on Overleaf or
+    undone, not left for the next edit to push.
+    """
+    repo_path = get_repo_path(project.project_id)
+    if note := await run_local(_commit, ctx.repo, repo_path, changes, msg):
+        ctx.warnings.append(f"⚠ {note}")
+    return await _push(ctx.repo, project) if push else None
+
+
+async def _read_text(path: Path, limit: int = -1, errors: str = "strict") -> str:
+    """Read up to *limit* characters without holding up other calls."""
+
+    def read() -> str:
+        with path.open(encoding="utf-8", errors=errors) as file:
+            return file.read(limit)
+
+    return await run_local(read)  # Windows can't replace a file that is still open
 
 
 def _project_files(repo_path: Path) -> list[Path]:
@@ -261,9 +350,9 @@ async def create_file(
     msg = commit_message or f"Add {file_path}"
 
     async with acquire_project(project, force_pull=True, mode="write") as ctx:
-        target_path = validate_path(repo_path, file_path)
+        target_path, committed = await run_local(_committed, ctx.repo, repo_path, file_path)
 
-        if target_path.exists():
+        if committed is not None or target_path.is_dir():
             return ctx.wrap(
                 f"Error: File '{file_path}' already exists. Use edit_file to modify it."
             )
@@ -275,8 +364,7 @@ async def create_file(
                 f"No changes were written."
             )
 
-        await run_local(_commit, ctx.repo, repo_path, {target_path: content}, msg)
-        if push and (error := await _push(ctx.repo, project)):
+        if error := await to_the_end(_save(ctx, project, {target_path: content}, msg, push)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Created{' and pushed' if push else ''} '{file_path}'")
@@ -338,7 +426,9 @@ async def list_files(
 
     async with acquire_project(project, force_pull=False) as ctx:
         files = sorted(
-            str(f) for f in _project_files(repo_path) if not extension or f.suffix == extension
+            f.as_posix()
+            for f in _project_files(repo_path)
+            if not extension or f.suffix == extension
         )
 
         if not files:
@@ -364,10 +454,10 @@ async def read_file(
         int,
         Field(
             description=(
-                "Truncate output to this many bytes (default: 200000, "
+                "Truncate output to this many characters (default: 200000, "
                 "ceiling: 2000000). Guards against multi-MB files flooding "
                 "the context window. Truncation is marked with "
-                "[file truncated at N bytes]."
+                "[file truncated at N characters]."
             )
         ),
     ] = 200000,
@@ -378,7 +468,7 @@ async def read_file(
     """Read the full text content of a file from an Overleaf project.
 
     For LaTeX section-level access prefer get_section_content (lighter
-    response, no risk of hitting max_bytes on a long document).
+    response).
     """
     project = resolve_project(project_name, git_token, project_id)
     repo_path = get_repo_path(project.project_id)
@@ -388,17 +478,17 @@ async def read_file(
     async with acquire_project(project, force_pull=False) as ctx:
         target_path = validate_path(repo_path, file_path)
 
-        if not target_path.exists():
+        if not target_path.is_file():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text(encoding="utf-8")
+        content = await _read_text(target_path, max_bytes + 1)
         truncated = len(content) > max_bytes
         if truncated:
             content = content[:max_bytes]
 
         body = f"Content of '{file_path}':\n\n{content}"
         if truncated:
-            body += f"\n\n[file truncated at {max_bytes} bytes]"
+            body += f"\n\n[file truncated at {max_bytes} characters]"
         return ctx.wrap(body)
 
 
@@ -418,10 +508,10 @@ async def get_sections(
     async with acquire_project(project, force_pull=False) as ctx:
         target_path = validate_path(repo_path, file_path)
 
-        if not target_path.exists():
+        if not target_path.is_file():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text(encoding="utf-8")
+        content = await _read_text(target_path)
         sections = parse_sections(content)
 
         if not sections:
@@ -449,18 +539,22 @@ async def get_section_content(
     async with acquire_project(project, force_pull=False) as ctx:
         target_path = validate_path(repo_path, file_path)
 
-        if not target_path.exists():
+        if not target_path.is_file():
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text(encoding="utf-8")
+        content = await _read_text(target_path)
         section_content = get_section_by_title(content, section_title)
+        sections = parse_sections(content)
 
         if section_content is None:
-            sections = parse_sections(content)
             available = ", ".join(f"'{s['title']}'" for s in sections)
             return ctx.wrap(
                 f"Error: Section '{section_title}' not found. Available sections: {available}"
             )
+
+        same_title = sum(s["title"].lower() == section_title.lower() for s in sections)
+        if same_title > 1:
+            ctx.warnings.append(f"⚠ {same_title} sections have this title; this is the first")
 
         return ctx.wrap(f"Content of section '{section_title}':\n\n{section_content}")
 
@@ -601,9 +695,8 @@ async def get_diff(
     else:
         diff_args.append(from_ref)
 
-    if path_filters:
-        diff_args.append("--")
-        diff_args.extend(path_filters)
+    # The user's own Git settings may add colors or replace the diff program.
+    diff_args = ["--no-ext-diff", "--no-color", *diff_args, "--", *path_filters]
 
     async with acquire_project(project, force_pull=False) as ctx:
         try:
@@ -675,8 +768,8 @@ async def status_summary(
         main_tex = None
         for tf in tex_files:
             full = repo_path / tf
-            text = full.read_text(encoding="utf-8", errors="replace")
-            if r"\documentclass" in text or r"\begin{document}" in text:
+            text = await _read_text(full, errors="replace")
+            if r"\documentclass" in text or DOCUMENT_START.search(text):
                 main_tex = tf
                 sections = parse_sections(text)
                 for s in sections:
@@ -690,7 +783,7 @@ async def status_summary(
             f"Last commit: {last_commit}",
         ]
         if main_tex:
-            lines.append(f"\nMain document: {main_tex}")
+            lines.append(f"\nMain document: {main_tex.as_posix()}")
             if structure_lines:
                 lines.append("Sections:")
                 lines.extend(structure_lines)
@@ -705,18 +798,21 @@ async def status_summary(
 # === UPDATE OPERATIONS ===
 
 
-def _match_error(content: str, old_string: str, file_path: str) -> str | None:
-    """Return why *old_string* can't be replaced, or None if it occurs exactly once."""
-    count = content.count(old_string)
-    if count == 0:
-        preview = content[:500] + "..." if len(content) > 500 else content
-        return f"Error: old_string not found in '{file_path}'. File preview:\n{preview}"
-    if count > 1:
-        return (
-            f"Error: old_string appears {count} times in '{file_path}'. "
+def _replace(content: str, old: str, new: str, file_path: str) -> tuple[str, str | None]:
+    """Replace *old*, which must occur exactly once. Returns (new content, error)."""
+    text, old = _lf(content), _lf(old)
+    if not old:
+        return content, "Error: old_string is empty. Use rewrite_file to replace a whole file."
+    start = text.find(old)
+    if start == -1:
+        preview = text[:500] + "..." if len(text) > 500 else text
+        return content, f"Error: old_string not found in '{file_path}'. File preview:\n{preview}"
+    if text.find(old, start + 1) != -1:  # matches may overlap: 'aa' occurs twice in 'aaa'
+        return content, (
+            f"Error: old_string appears more than once in '{file_path}'. "
             f"Make it more specific to match exactly once."
         )
-    return None
+    return _splice(content, start, start + len(old), new), None
 
 
 async def edit_file(
@@ -741,14 +837,13 @@ async def edit_file(
     msg = commit_message or f"Edit {file_path}"
 
     async with acquire_project(project, force_pull=True, mode="write") as ctx:
-        target_path = validate_path(repo_path, file_path)
+        target_path, committed = await run_local(_committed, ctx.repo, repo_path, file_path)
 
-        if not target_path.exists():
+        if committed is None:
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text(encoding="utf-8")
-
-        if error := _match_error(content, old_string, file_path):
+        new_content, error = _replace(committed.decode(), old_string, new_string, file_path)
+        if error:
             return ctx.wrap(error)
 
         if dry_run:
@@ -758,9 +853,7 @@ async def edit_file(
                 f"No changes were written."
             )
 
-        new_content = content.replace(old_string, new_string, 1)
-        await run_local(_commit, ctx.repo, repo_path, {target_path: new_content}, msg)
-        if push and (error := await _push(ctx.repo, project)):
+        if error := await to_the_end(_save(ctx, project, {target_path: new_content}, msg, push)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Edited{' and pushed' if push else ''} '{file_path}'")
@@ -795,20 +888,21 @@ async def edit_files(
         # Keyed by resolved path, so 'a.tex' and './a.tex' are the same file.
         contents: dict[Path, str] = {}
         for number, edit in enumerate(edits, 1):
-            file_path, old_string = edit["file_path"], edit["old_string"]
-            target_path = validate_path(repo_path, file_path)
+            file_path = edit["file_path"]
+            target_path, committed = await run_local(_committed, ctx.repo, repo_path, file_path)
             error: str | None
-            if target_path not in contents and not target_path.exists():
+            if committed is None:
                 error = f"Error: File '{file_path}' not found"
             else:
                 if target_path not in contents:
-                    contents[target_path] = target_path.read_text(encoding="utf-8")
-                error = _match_error(contents[target_path], old_string, file_path)
+                    contents[target_path] = committed.decode()
+                contents[target_path], error = _replace(
+                    contents[target_path], edit["old_string"], edit["new_string"], file_path
+                )
             if error:
                 return ctx.wrap(
                     f"{error}\n\nThis was edit {number} of {len(edits)}. No changes were written."
                 )
-            contents[target_path] = contents[target_path].replace(old_string, edit["new_string"], 1)
 
         root = repo_path.resolve()
         files = [path.relative_to(root).as_posix() for path in contents]
@@ -817,8 +911,7 @@ async def edit_files(
             return ctx.wrap(f"Dry run: would apply {summary}\nNo changes were written.")
 
         msg = commit_message or f"Edit {', '.join(files)}"
-        await run_local(_commit, ctx.repo, repo_path, contents, msg)
-        if push and (error := await _push(ctx.repo, project)):
+        if error := await to_the_end(_save(ctx, project, contents, msg, push)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Applied{' and pushed' if push else ''} {summary}")
@@ -844,22 +937,20 @@ async def rewrite_file(
     msg = commit_message or f"Rewrite {file_path}"
 
     async with acquire_project(project, force_pull=True, mode="write") as ctx:
-        target_path = validate_path(repo_path, file_path)
+        target_path, committed = await run_local(_committed, ctx.repo, repo_path, file_path)
 
-        if not target_path.exists():
+        if committed is None:
             return ctx.wrap(f"Error: File '{file_path}' not found. Use create_file to create it.")
 
         if dry_run:
-            existing_size = target_path.stat().st_size
             return ctx.wrap(
                 f"Dry run: would rewrite '{file_path}'\n"
-                f"Existing size: {existing_size} bytes\n"
+                f"Existing size: {len(committed)} bytes\n"
                 f"New size: {len(content)} chars\n"
                 f"No changes were written."
             )
 
-        await run_local(_commit, ctx.repo, repo_path, {target_path: content}, msg)
-        if push and (error := await _push(ctx.repo, project)):
+        if error := await to_the_end(_save(ctx, project, {target_path: content}, msg, push)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Rewrote{' and pushed' if push else ''} '{file_path}'")
@@ -888,25 +979,28 @@ async def update_section(
     msg = commit_message or f"Update section '{section_title}'"
 
     async with acquire_project(project, force_pull=True, mode="write") as ctx:
-        target_path = validate_path(repo_path, file_path)
+        target_path, committed = await run_local(_committed, ctx.repo, repo_path, file_path)
 
-        if not target_path.exists():
+        if committed is None:
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
-        content = target_path.read_text(encoding="utf-8")
-        sections = parse_sections(content)
+        content = committed.decode()
+        sections = parse_sections(_lf(content))
 
-        section = None
-        for s in sections:
-            if s["title"].lower() == section_title.lower():
-                section = s
-                break
+        matches = [s for s in sections if s["title"].lower() == section_title.lower()]
 
-        if section is None:
+        if not matches:
             available = ", ".join(f"'{s['title']}'" for s in sections)
             return ctx.wrap(
                 f"Error: Section '{section_title}' not found. Available sections: {available}"
             )
+
+        if len(matches) > 1:
+            return ctx.wrap(
+                f"Error: {len(matches)} sections in '{file_path}' are titled '{section_title}'. "
+                "Use edit_file to change one of them."
+            )
+        section = matches[0]
 
         if dry_run:
             old_len = section["end_pos"] - section["body_pos"]
@@ -917,12 +1011,12 @@ async def update_section(
                 f"No changes were written."
             )
 
-        header = content[: section["body_pos"]]
-        rest = content[section["end_pos"] :]
-        new_file_content = f"{header}\n{new_content.strip()}\n{rest}"
+        body = f"\n{new_content.strip()}\n"
+        new_file_content = _splice(content, section["body_pos"], section["end_pos"], body)
 
-        await run_local(_commit, ctx.repo, repo_path, {target_path: new_file_content}, msg)
-        if push and (error := await _push(ctx.repo, project)):
+        if error := await to_the_end(
+            _save(ctx, project, {target_path: new_file_content}, msg, push)
+        ):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Updated section '{section_title}'{' and pushed' if push else ''}")
@@ -972,7 +1066,7 @@ async def sync_project(
         # is_dirty() is safe here because we hold the lock — no other tool
         # can be mid-commit against this working tree.
         try:
-            dirty = _open_repo(repo_path).is_dirty()
+            dirty = await run_local(lambda: _open_repo(repo_path).is_dirty())
         except StaleRepoWarning as w:
             return f"Error syncing: {w}"
         except InvalidGitRepositoryError:
@@ -1075,19 +1169,17 @@ async def delete_file(
     msg = commit_message or f"Delete {file_path}"
 
     async with acquire_project(project, force_pull=True, mode="write") as ctx:
-        target_path = validate_path(repo_path, file_path)
+        target_path, committed = await run_local(_committed, ctx.repo, repo_path, file_path)
 
-        if not target_path.exists():
+        if committed is None:
             return ctx.wrap(f"Error: File '{file_path}' not found")
 
         if dry_run:
-            size = target_path.stat().st_size
             return ctx.wrap(
-                f"Dry run: would delete '{file_path}' ({size} bytes)\nNo changes were written."
+                f"Dry run: would delete '{file_path}' ({len(committed)} bytes)\nNo changes were written."
             )
 
-        await run_local(_commit, ctx.repo, repo_path, {target_path: None}, msg)
-        if push and (error := await _push(ctx.repo, project)):
+        if error := await to_the_end(_save(ctx, project, {target_path: None}, msg, push)):
             return ctx.wrap(error)
 
         return ctx.wrap(f"Deleted{' and pushed' if push else ''} '{file_path}'")

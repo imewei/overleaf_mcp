@@ -52,6 +52,10 @@ def _parse_config_file(config_path: Path) -> Config:
 
     projects = {}
     for key, proj in data.get("projects", {}).items():
+        if missing := {"projectId", "gitToken"} - proj.keys():
+            raise ValueError(
+                f"Project '{key}' in {config_path} has no {' or '.join(sorted(missing))}"
+            )
         projects[key] = ProjectConfig(
             name=proj.get("name", key),
             project_id=proj["projectId"],

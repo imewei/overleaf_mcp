@@ -424,11 +424,14 @@ def _setup_repo_with_files(
     """
     monkeypatch.setattr(git_ops, "TEMP_DIR", str(tmp_path))
     repo_dir = tmp_path / "p1"
-    repo_dir.mkdir()
+    (repo_dir / ".git").mkdir(parents=True)
     for name, content in files.items():
         (repo_dir / name).write_text(content)
     fake_repo = MagicMock()
     fake_repo.config_reader.return_value.get_value.return_value = "stamped"
+    fake_repo.git.diff.return_value = ""
+    committed = {name: content.encode() for name, content in files.items()}
+    monkeypatch.setattr("overleaf_mcp.tools._blob", lambda repo, file: committed.get(file))
     return fake_repo
 
 
@@ -605,7 +608,7 @@ def test_rewrite_file_skips_push_when_push_false(tmp_path: Path, monkeypatch: py
         )
 
     fake_repo.index.commit.assert_called()
-    fake_repo.remotes.origin.push.assert_not_called()
+    fake_repo.git.push.assert_not_called()
     assert "and pushed" not in result  # the bool is False → omitted phrase
 
 
@@ -704,7 +707,7 @@ def test_delete_file_skips_push_when_push_false(tmp_path: Path, monkeypatch: pyt
         )
 
     fake_repo.index.commit.assert_called()
-    fake_repo.remotes.origin.push.assert_not_called()
+    fake_repo.git.push.assert_not_called()
     assert "Deleted" in result and "and pushed" not in result
 
 
@@ -736,7 +739,7 @@ def test_update_section_skips_push_when_push_false(tmp_path: Path, monkeypatch: 
         )
 
     fake_repo.index.commit.assert_called()
-    fake_repo.remotes.origin.push.assert_not_called()
+    fake_repo.git.push.assert_not_called()
     assert "Updated section 'Intro'" in result
     assert "and pushed" not in result
 
