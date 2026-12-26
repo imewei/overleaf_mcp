@@ -197,7 +197,7 @@ def test_ensure_repo_logs_shallow_depth_on_cold_clone(
     # to set the value. We don't care about the writer details here, only
     # that the shallow-clone log line fires.
     fake_repo.config_reader.return_value.get_value.side_effect = NoSectionError("user")
-    with patch("overleaf_mcp.git_ops.Repo.clone_from", return_value=fake_repo):
+    with patch("overleaf_mcp.git_ops.Repo", **{"clone_from.return_value": fake_repo}):
         git_ops.ensure_repo(proj)
 
     log_msgs = [r.message for r in caplog.records]
@@ -758,7 +758,7 @@ def test_sync_project_clones_when_repo_missing(tmp_path: Path, monkeypatch: pyte
     from configparser import NoSectionError
 
     fake_clone.config_reader.return_value.get_value.side_effect = NoSectionError("user")
-    with patch("overleaf_mcp.git_ops.Repo.clone_from", return_value=fake_clone):
+    with patch("overleaf_mcp.git_ops.Repo", **{"clone_from.return_value": fake_clone}):
         result = asyncio.run(sync_project(git_token="t", project_id="newp"))
     assert "Cloned project" in result
 
@@ -778,7 +778,7 @@ def test_sync_project_reports_stale_warning_as_error(
     fake_repo.is_dirty.return_value = False
     fake_repo.config_reader.return_value.get_value.return_value = "stamped"
     fake_repo.remotes.origin.url = ""
-    fake_repo.remotes.origin.pull.side_effect = GitCommandError(
+    fake_repo.remotes.origin.fetch.side_effect = GitCommandError(
         "pull",
         128,
         b"",

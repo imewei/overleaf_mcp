@@ -33,7 +33,7 @@ from overleaf_mcp.config import (
 from overleaf_mcp.git_ops import (
     StaleRepoWarning,
     ToolContext,
-    _lock_for,
+    _rwlock_for,
     _run_blocking,
     acquire_project,
     ensure_repo,
@@ -75,7 +75,7 @@ def _make_fake_repo(origin_url: str = "") -> MagicMock:
     """A MagicMock shaped like a git.Repo with a settable origin URL."""
     repo = MagicMock()
     repo.remotes.origin.url = origin_url or ""
-    repo.remotes.origin.pull = MagicMock()
+    repo.remotes.origin.fetch = MagicMock()
     repo.remotes.origin.set_url = MagicMock(
         side_effect=lambda new: setattr(repo.remotes.origin, "url", new)
     )
@@ -155,7 +155,7 @@ def test_ensure_repo_skips_pull_within_ttl(
 
     # Count-based: directly asserts the invariant "TTL suppresses network I/O"
     # without depending on wall-clock speed (flaky on slow CI).
-    assert fake_repo.remotes.origin.pull.call_count == 1
+    assert fake_repo.remotes.origin.fetch.call_count == 1
 
 
 def test_ensure_repo_force_pull_bypasses_ttl(
@@ -171,7 +171,7 @@ def test_ensure_repo_force_pull_bypasses_ttl(
         ensure_repo(fake_project, force_pull=False)
         ensure_repo(fake_project, force_pull=True)
 
-    assert fake_repo.remotes.origin.pull.call_count == 2
+    assert fake_repo.remotes.origin.fetch.call_count == 2
 
 
 def test_ensure_repo_pulls_after_ttl_expiry(
@@ -188,7 +188,7 @@ def test_ensure_repo_pulls_after_ttl_expiry(
         git_ops._LAST_PULL[git_ops._pull_cache_key(fake_project)] -= 10.0
         ensure_repo(fake_project)
 
-    assert fake_repo.remotes.origin.pull.call_count == 2
+    assert fake_repo.remotes.origin.fetch.call_count == 2
 
 
 def test_shallow_clone_kwargs_off_by_default(monkeypatch: pytest.MonkeyPatch):
@@ -227,7 +227,7 @@ def test_ensure_repo_raises_stale_on_pull_failure(
     (tmp_path / fake_project.project_id).mkdir()
 
     fake_repo = _make_fake_repo()
-    fake_repo.remotes.origin.pull.side_effect = GitCommandError("pull", 1, b"", b"boom")
+    fake_repo.remotes.origin.fetch.side_effect = GitCommandError("pull", 1, b"", b"boom")
     with (
         patch("overleaf_mcp.git_ops.Repo", return_value=fake_repo),
         pytest.raises(StaleRepoWarning, match="boom"),
@@ -311,7 +311,7 @@ def test_acquire_project_falls_back_on_auth_failure(
     # The exact stderr text Overleaf returns on a bad token (also covered
     # by test_pull_does_not_retry_on_permanent_failure for the no-retry
     # invariant; this test covers the user-facing behavior end-to-end).
-    fake_repo.remotes.origin.pull.side_effect = GitCommandError(
+    fake_repo.remotes.origin.fetch.side_effect = GitCommandError(
         "pull",
         128,
         b"",
@@ -344,7 +344,7 @@ def test_acquire_project_releases_lock_on_exception(
     fake_repo = _make_fake_repo()
 
     async def _run():
-        rwlock = _lock_for(fake_project.project_id)
+        rwlock = _rwlock_for(fake_project.project_id)
         with (
             patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo),
             pytest.raises(RuntimeError, match="boom"),
@@ -603,7 +603,10 @@ def test_acquire_project_writer_excludes_readers(
                 overlap_with_writer = True
 
     async def _run():
-        with patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo):
+        with (
+            patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo),
+            patch("overleaf_mcp.git_ops.Repo", return_value=fake_repo),
+        ):
             # Start writer first, then a few readers that would overlap
             # if exclusion is not honored.
             w = asyncio.create_task(writer())
@@ -675,7 +678,7 @@ def test_pull_cache_separates_clients_with_different_tokens(
         ensure_repo(proj_b)  # client B should ALSO pull — different token
 
     # Critical invariant: B is not piggybacking on A's freshness flag.
-    assert fake_repo.remotes.origin.pull.call_count == 2, (
+    assert fake_repo.remotes.origin.fetch.call_count == 2, (
         "Client B's pull was suppressed by client A's TTL entry — _LAST_PULL key is too coarse"
     )
 
@@ -694,7 +697,7 @@ def test_pull_cache_same_token_still_dedupes(monkeypatch: pytest.MonkeyPatch, tm
         ensure_repo(proj)
 
     # v1 behavior preserved: identical (project_id, token) hits the cache
-    assert fake_repo.remotes.origin.pull.call_count == 1
+    assert fake_repo.remotes.origin.fetch.call_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -723,7 +726,7 @@ def test_ensure_repo_stamps_user_on_fresh_clone(
     config_writer = MagicMock()
     fresh_clone.config_writer.return_value.__enter__.return_value = config_writer
 
-    with patch("overleaf_mcp.git_ops.Repo.clone_from", return_value=fresh_clone):
+    with patch("overleaf_mcp.git_ops.Repo", **{"clone_from.return_value": fresh_clone}):
         ensure_repo(fake_project)
 
     # The set_value calls should include both user.name and user.email
@@ -877,14 +880,14 @@ def test_pull_retries_once_on_transient_failure(
     transient = GitCommandError(
         "pull", 1, b"", b"early EOF\nfatal: the remote end hung up unexpectedly"
     )
-    fake_repo.remotes.origin.pull.side_effect = [transient, None]
+    fake_repo.remotes.origin.fetch.side_effect = [transient, None]
 
     with patch("overleaf_mcp.git_ops.Repo", return_value=fake_repo):
         # Should NOT raise — the retry succeeds
         repo = ensure_repo(fake_project)
         assert repo is fake_repo
 
-    assert fake_repo.remotes.origin.pull.call_count == 2
+    assert fake_repo.remotes.origin.fetch.call_count == 2
 
 
 def test_pull_raises_stale_after_retry_exhausted(
@@ -898,7 +901,7 @@ def test_pull_raises_stale_after_retry_exhausted(
 
     fake_repo = _make_fake_repo()
     transient = GitCommandError("pull", 1, b"", b"connection reset by peer")
-    fake_repo.remotes.origin.pull.side_effect = transient
+    fake_repo.remotes.origin.fetch.side_effect = transient
 
     with (
         patch("overleaf_mcp.git_ops.Repo", return_value=fake_repo),
@@ -907,7 +910,7 @@ def test_pull_raises_stale_after_retry_exhausted(
         ensure_repo(fake_project)
 
     # Two attempts: original + retry
-    assert fake_repo.remotes.origin.pull.call_count == 2
+    assert fake_repo.remotes.origin.fetch.call_count == 2
 
 
 def test_pull_does_not_retry_on_permanent_failure(
@@ -927,7 +930,7 @@ def test_pull_does_not_retry_on_permanent_failure(
         b"",
         b"fatal: Authentication failed for 'https://git.overleaf.com/...'",
     )
-    fake_repo.remotes.origin.pull.side_effect = permanent
+    fake_repo.remotes.origin.fetch.side_effect = permanent
 
     with (
         patch("overleaf_mcp.git_ops.Repo", return_value=fake_repo),
@@ -936,7 +939,7 @@ def test_pull_does_not_retry_on_permanent_failure(
         ensure_repo(fake_project)
 
     # Critical: no retry burned on a permanent failure
-    assert fake_repo.remotes.origin.pull.call_count == 1
+    assert fake_repo.remotes.origin.fetch.call_count == 1
 
 
 def test_is_transient_classification():
@@ -1206,7 +1209,10 @@ def test_contention_writer_blocks_readers_then_readers_run_concurrently(
         return tag
 
     async def _run():
-        with patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo):
+        with (
+            patch("overleaf_mcp.git_ops.ensure_repo", return_value=fake_repo),
+            patch("overleaf_mcp.git_ops.Repo", return_value=fake_repo),
+        ):
             w = asyncio.create_task(writer())
             r1 = asyncio.create_task(reader("a"))
             r2 = asyncio.create_task(reader("b"))
@@ -1341,7 +1347,7 @@ def test_transient_retry_releases_lock_during_backoff(
             raise GitCommandError("pull", 1, b"", b"early EOF")
         return None
 
-    fake_repo.remotes.origin.pull.side_effect = pull_side_effect
+    fake_repo.remotes.origin.fetch.side_effect = pull_side_effect
     reader_entered_during_backoff = False
 
     async def write_caller_that_retries():
@@ -1429,7 +1435,7 @@ def test_sync_project_retry_releases_lock_during_backoff(
             raise GitCommandError("pull", 1, b"", b"early EOF")
         return None
 
-    fake_repo.remotes.origin.pull.side_effect = pull_side_effect
+    fake_repo.remotes.origin.fetch.side_effect = pull_side_effect
     # Not-dirty so sync_project proceeds into the refresh path
     fake_repo.is_dirty = MagicMock(return_value=False)
     reader_completed_during_backoff = False
@@ -1605,7 +1611,7 @@ def test_stale_warning_contains_redacted_url_not_token(
     fake_repo = _make_fake_repo()
     # Git error with the token embedded in the URL — the exact shape of
     # what GitPython surfaces when the pull fails mid-request.
-    fake_repo.remotes.origin.pull.side_effect = GitCommandError(
+    fake_repo.remotes.origin.fetch.side_effect = GitCommandError(
         "pull",
         128,
         b"",

@@ -88,9 +88,9 @@ Phase 1 — refresh (always exclusive)
 
 .. code-block:: python
 
-    async with rwlock.exclusive():
+    async with project_lock(project.project_id):
         try:
-            repo = await _run_blocking(ensure_repo, project, force_pull=...)
+            repo = await refresh_repo(project, force_pull=...)
         except StaleRepoWarning as w:
             repo = Repo(get_repo_path(project.project_id))  # local snapshot
             warnings = [f"⚠ could not refresh from Overleaf: {w}"]
@@ -102,13 +102,17 @@ Serializing *just the refresh* is cheap: when :envvar:`OVERLEAF_PULL_TTL`
 is still valid, ``ensure_repo`` is a wall-clock check + a ``Repo(...)``
 open. Holding exclusive for microseconds is free.
 
+The refresh has two steps. The fetch can time out, and then finishes in the
+background, so it changes no files and doesn't move HEAD. The fast-forward (or
+the replay of unpushed commits) is local, has no timeout and always runs to the
+end, even if the client cancels.
+
 Phase 2 — body (read-shared, write-exclusive)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. code-block:: python
 
-    body_lock = rwlock.shared() if mode == "read" else rwlock.exclusive()
-    async with body_lock:
+    async with project_lock(project.project_id, shared=mode == "read"):
         yield ToolContext(repo=repo, warnings=warnings)
 
 Why split? Read tools only touch the working tree — they don't mutate
@@ -118,6 +122,11 @@ both, so they keep the old v1 "one at a time" serialization.
 The lock is **writer-priority**: a pending writer blocks new readers,
 which prevents reader starvation if a client hammers read tools while
 a write is queued.
+
+The lock also covers **other server processes**. Each Claude session starts its
+own server, and all of them use the same clones, so ``project_lock`` locks
+``<project_id>.lock`` beside the clone too. The operating system frees that lock
+if a server dies. On Windows, reads don't take it.
 
 Why keyed per-project
 ~~~~~~~~~~~~~~~~~~~~~
@@ -152,7 +161,7 @@ Three layers guard against a wedged connection.
       - Mechanism
       - Bounds
     * - **asyncio**
-      - ``asyncio.wait_for`` on every blocking call
+      - ``asyncio.wait_for`` on fetch, push, clone and history reads
       - :envvar:`OVERLEAF_GIT_TIMEOUT` (default 60s) — caller latency
     * - **libgit**
       - :envvar:`GIT_HTTP_LOW_SPEED_LIMIT` /

@@ -122,6 +122,10 @@ def get_project_config(project_name: str | None = None) -> ProjectConfig:
         project_name = config.default_project or next(iter(config.projects.keys()))
 
     if project_name not in config.projects:
+        # list_projects shows display names, so they get used too.
+        named = [key for key, p in config.projects.items() if p.name == project_name]
+        if len(named) == 1:
+            return config.projects[named[0]]
         available = ", ".join(config.projects.keys())
         raise ValueError(f"Project '{project_name}' not found. Available: {available}")
 

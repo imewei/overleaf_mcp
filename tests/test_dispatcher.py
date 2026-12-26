@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -443,7 +446,7 @@ def test_conflicting_unpushed_commit_is_set_aside(bare_repo):
 
 
 def test_uncommitted_work_survives_divergence(bare_repo):
-    """With a dirty tree nothing may be replayed, set aside, or discarded."""
+    """Uncommitted and unpushed changes are both set aside, and both recoverable."""
     tmp_path, _ = bare_repo
     clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
     run("rewrite_file", {"file_path": "main.tex", "content": "mine\n", "push": False})
@@ -451,9 +454,14 @@ def test_uncommitted_work_survives_divergence(bare_repo):
     _collaborator_edits(tmp_path, "main.tex", "theirs\n")
     git_ops._LAST_PULL.clear()
 
-    assert "could not refresh" in run("read_file", {"file_path": "main.tex"})
-    assert (clone_path / "main.tex").read_text() == "uncommitted\n"
-    assert Repo(clone_path).git.show("HEAD:main.tex") == "mine"
+    result = run("read_file", {"file_path": "main.tex"})
+    assert "theirs" in result
+    assert "overleaf-mcp-unpushed-" in result
+    assert "git stash" in result
+    clone = Repo(clone_path)
+    assert clone.git.show("stash@{0}:main.tex") == "uncommitted"
+    unpushed = next(h for h in clone.heads if h.name.startswith("overleaf-mcp-unpushed-"))
+    assert clone.git.show(f"{unpushed.name}:main.tex") == "mine"
 
 
 def _diverge(tmp_path: Path, remote_file: str) -> Repo:
@@ -464,17 +472,17 @@ def _diverge(tmp_path: Path, remote_file: str) -> Repo:
     return Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
 
 
-def test_timed_out_pull_leaves_unpushed_commits_alone(bare_repo, monkeypatch):
-    """The abandoned pull finishes after the lock is released; it must not replay."""
+def test_timed_out_fetch_leaves_unpushed_commits_alone(bare_repo, monkeypatch):
+    """The abandoned fetch finishes after the lock is released; it must not replay."""
     tmp_path, _ = bare_repo
     clone = _diverge(tmp_path, "main.tex")
     mine = clone.head.commit.hexsha
-    real_pull, finished = Remote.pull, threading.Event()
+    real_fetch, finished = Remote.fetch, threading.Event()
 
-    def slow_pull(self, *args, **kwargs):
+    def slow_fetch(self, *args, **kwargs):
         time.sleep(0.6)
         try:
-            return real_pull(self, *args, **kwargs)
+            return real_fetch(self, *args, **kwargs)
         finally:
             finished.set()
 
@@ -485,7 +493,7 @@ def test_timed_out_pull_leaves_unpushed_commits_alone(bare_repo, monkeypatch):
         return result
 
     with monkeypatch.context() as patched:
-        patched.setattr(Remote, "pull", slow_pull)
+        patched.setattr(Remote, "fetch", slow_fetch)
         patched.setenv("OVERLEAF_GIT_TIMEOUT", "0.2")
         assert "timed out" in asyncio.run(read_then_wait())
     assert finished.is_set()
@@ -1028,3 +1036,292 @@ def test_inline_credentials_override_config(bare_repo):
         },
     )
     assert "main.tex" in result
+
+
+# ---------------------------------------------------------------------------
+# Several servers, killed servers, slow networks
+# ---------------------------------------------------------------------------
+
+
+_WORKER = """
+import asyncio, sys
+from overleaf_mcp import tools
+
+async def main():
+    for i in range(4):
+        print(await tools.create_file(f"w{sys.argv[1]}_{i}.tex", "x"))
+
+asyncio.run(main())
+"""
+
+
+def test_servers_sharing_a_clone_take_turns(bare_repo):
+    """Each Claude session starts its own server, all on the same clone."""
+    tmp_path, bare = bare_repo
+    run("list_files", {})
+    env = {
+        **os.environ,
+        "OVERLEAF_CONFIG_FILE": str(tmp_path / "none.json"),
+        "OVERLEAF_PROJECT_ID": PROJECT_ID,
+        "OVERLEAF_GIT_TOKEN": "t",
+        "OVERLEAF_GIT_URL": git_ops.OVERLEAF_GIT_URL,
+        "OVERLEAF_TEMP_DIR": str(git_ops.TEMP_DIR),
+    }
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-c", _WORKER, str(n)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        for n in range(3)
+    ]
+    output = "".join(w.communicate(timeout=120)[0] for w in workers)
+    assert output.count("Created and pushed") == 12, output
+    assert len([b for b in bare.head.commit.tree if b.name.startswith("w")]) == 12
+    assert Repo(tmp_path / "overleaf_cache" / PROJECT_ID).git.status("--porcelain") == ""
+
+
+def test_waiting_for_another_server_gives_up(bare_repo, monkeypatch):
+    run("list_files", {})
+    monkeypatch.setenv("OVERLEAF_GIT_TIMEOUT", "0.1")
+    holder = os.open(Path(git_ops.TEMP_DIR) / f"{PROJECT_ID}.lock", os.O_RDWR)
+    try:
+        assert git_ops._try_lock(holder, shared=False)
+        with pytest.raises(TimeoutError, match="Another overleaf-mcp server"):
+            run("sync_project", {})
+    finally:
+        os.close(holder)
+
+
+def test_timed_out_fetch_never_moves_the_clone(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    git_ops._LAST_PULL.clear()
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    before = clone.head.commit.hexsha
+    real_fetch, finished = Remote.fetch, threading.Event()
+
+    def slow_fetch(self, *args, **kwargs):
+        time.sleep(0.6)
+        try:
+            return real_fetch(self, *args, **kwargs)
+        finally:
+            finished.set()
+
+    async def read_then_wait() -> str:
+        result = await execute_tool("read_file", {"file_path": "refs.bib"})
+        await asyncio.to_thread(finished.wait, 10)
+        await asyncio.sleep(0.3)
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Remote, "fetch", slow_fetch)
+        patched.setenv("OVERLEAF_GIT_TIMEOUT", "0.2")
+        assert "timed out" in asyncio.run(read_then_wait())
+    assert finished.is_set()
+    assert clone.head.commit.hexsha == before
+    # The late fetch must not make the clone look fresh.
+    assert "theirs" in run("read_file", {"file_path": "refs.bib"})
+
+
+def test_timed_out_push_says_what_to_do(bare_repo, monkeypatch):
+    run("list_files", {})
+    real_push, finished = Remote.push, threading.Event()
+
+    def slow_push(self, *args, **kwargs):
+        time.sleep(1.5)
+        try:
+            return real_push(self, *args, **kwargs)
+        finally:
+            finished.set()
+
+    async def edit_then_wait() -> str:
+        args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+        result = await execute_tool("edit_file", args)
+        await asyncio.to_thread(finished.wait, 10)
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(Remote, "push", slow_push)
+        patched.setenv("OVERLEAF_GIT_TIMEOUT", "1")
+        result = asyncio.run(edit_then_wait())
+    assert result.startswith("Error: committed locally")
+    assert "do not repeat the edit" in result
+
+
+@pytest.mark.parametrize("damage", ["empty", "no-repo"])
+def test_broken_clone_is_set_aside(bare_repo, damage):
+    tmp_path, _ = bare_repo
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / ".git").mkdir(parents=True)
+    if damage == "no-repo":
+        (clone_path / "notes.tex").write_text("keep me")
+    tool = "read_file" if damage == "empty" else "sync_project"
+    result = run(tool, {"file_path": "main.tex"} if damage == "empty" else {})
+    assert "Hello" in result or result.startswith("Synced")
+    aside = list(clone_path.parent.glob(f"{PROJECT_ID}.broken-*"))
+    assert len(aside) == 1
+    assert (aside[0] / "notes.tex").exists() == (damage == "no-repo")
+
+
+def test_failed_clone_leaves_nothing_behind(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+
+    def half_clone(url, to_path, **kwargs):
+        (Path(to_path) / ".git").mkdir(parents=True)
+        raise GitCommandError("clone", 128, b"early EOF")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(git_ops.Repo, "clone_from", half_clone)
+        with pytest.raises(GitCommandError):
+            run("read_file", {"file_path": "main.tex"})
+    assert [p.name for p in (tmp_path / "overleaf_cache").iterdir()] == [f"{PROJECT_ID}.lock"]
+    assert "Hello" in run("read_file", {"file_path": "main.tex"})
+
+
+def test_clone_that_timed_out_may_finish_first(bare_repo, monkeypatch):
+    """Its thread goes on, and can put the clone in place while a retry is cloning."""
+    real_clone = Repo.clone_from
+
+    def clone_twice(url, to_path, **kwargs):
+        real_clone(url, Path(git_ops.TEMP_DIR) / PROJECT_ID, **kwargs).close()
+        return real_clone(url, to_path, **kwargs)
+
+    monkeypatch.setattr(git_ops.Repo, "clone_from", clone_twice)
+    assert "Hello" in run("read_file", {"file_path": "main.tex"})
+
+
+@pytest.mark.parametrize("lock", ["index.lock", "refs/remotes/origin/HEAD.lock"])
+def test_lock_file_of_a_dead_git_is_cleared(bare_repo, lock):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    path = tmp_path / "overleaf_cache" / PROJECT_ID / ".git" / lock
+    path.touch()
+    args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+    if lock == "index.lock":  # a recent one may belong to a live process
+        with pytest.raises(OSError, match=r"index\.lock"):
+            run("edit_file", args)
+    os.utime(path, (time.time() - 3600,) * 2)
+    assert run("edit_file", args).startswith("Edited and pushed")
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("create_file", {"file_path": "new/n.tex", "content": "x"}),
+        ("edit_file", {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}),
+        ("rewrite_file", {"file_path": "main.tex", "content": "x"}),
+        (
+            "update_section",
+            {"file_path": "main.tex", "section_title": "Methods", "new_content": "x"},
+        ),
+        ("delete_file", {"file_path": "refs.bib"}),
+    ],
+)
+def test_failed_save_is_undone(bare_repo, monkeypatch, tool, args):
+    """Otherwise the next edit would commit and push the change that 'failed'."""
+    tmp_path, bare = bare_repo
+    run("list_files", {})
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(IndexFile, "commit", fail)
+        with pytest.raises(OSError, match="disk full"):
+            run(tool, args)
+    assert Repo(tmp_path / "overleaf_cache" / PROJECT_ID).git.status("--porcelain") == ""
+    run("create_file", {"file_path": "other.tex", "content": "x"})
+    assert list(bare.head.commit.stats.files) == ["other.tex"]
+
+
+def test_cancelled_save_finishes_before_the_lock_is_released(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone = Repo(tmp_path / "overleaf_cache" / PROJECT_ID)
+    real_commit, started = IndexFile.commit, threading.Event()
+
+    def slow_commit(self, *args, **kwargs):
+        started.set()
+        time.sleep(0.5)
+        return real_commit(self, *args, **kwargs)
+
+    async def cancel_midway() -> str:
+        args = {"file_path": "main.tex", "old_string": "Hello", "new_string": "Bye"}
+        task = asyncio.create_task(execute_tool("edit_file", {**args, "push": False}))
+        await asyncio.to_thread(started.wait, 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return clone.git.status("--porcelain")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(IndexFile, "commit", slow_commit)
+        assert asyncio.run(cancel_midway()) == ""
+    assert "Edit main.tex" in clone.head.commit.message
+
+
+def test_leftovers_of_a_killed_edit_are_stashed(bare_repo):
+    """They blocked every refresh once Overleaf changed the same file."""
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "refs.bib").write_text("half written")
+    (clone_path / "new.tex").write_text("half created")
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    _collaborator_edits(tmp_path, "new.tex", "theirs too\n")
+    git_ops._LAST_PULL.clear()
+
+    result = run("read_file", {"file_path": "refs.bib"})
+    assert "theirs" in result
+    assert "git stash" in result
+    clone = Repo(clone_path)
+    assert "half written" in clone.git.stash("show", "-p")
+    assert "refresh" not in run("read_file", {"file_path": "new.tex"})
+    assert run("sync_project", {}).startswith("Synced")
+
+
+def test_leftovers_and_unpushed_commits_together(bare_repo):
+    tmp_path, bare = bare_repo
+    run("create_file", {"file_path": "mine.tex", "content": "mine", "push": False})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "refs.bib").write_text("half written")
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    git_ops._LAST_PULL.clear()
+
+    result = run("read_file", {"file_path": "refs.bib"})
+    assert "theirs" in result
+    assert "git stash" in result
+    assert "Pushed 1 commit(s)" in run("push_pending", {})
+    assert "mine.tex" in [b.name for b in bare.head.commit.tree]
+
+
+def test_failed_stash_does_not_look_fresh(bare_repo, monkeypatch):
+    tmp_path, _ = bare_repo
+    run("list_files", {})
+    clone_path = tmp_path / "overleaf_cache" / PROJECT_ID
+    (clone_path / "refs.bib").write_text("half written")
+    _collaborator_edits(tmp_path, "refs.bib", "theirs\n")
+    git_ops._LAST_PULL.clear()
+
+    def fail(self, *args, **kwargs):
+        raise GitCommandError("stash", 1, b"disk full")
+
+    monkeypatch.setattr(Git, "stash", fail, raising=False)
+    for _ in range(2):
+        assert "disk full" in run("read_file", {"file_path": "refs.bib"})
+
+
+def test_default_project_may_be_a_display_name(bare_repo):
+    config = json.loads(Path(config_mod.CONFIG_FILE).read_text())
+    key = next(iter(config["projects"]))
+    config["projects"][key]["name"] = "My Paper"
+    config["defaultProject"] = "My Paper"
+    Path(config_mod.CONFIG_FILE).write_text(json.dumps(config))
+    config_mod._CONFIG_CACHE = None
+    assert "Hello" in run("read_file", {"file_path": "main.tex"})
+    assert "Hello" in run("read_file", {"file_path": "main.tex", "project_name": "My Paper"})

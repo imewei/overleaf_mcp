@@ -92,7 +92,7 @@ Field reference:
       - The Git token (from **Menu → Git**).
     * - ``defaultProject``
       - string
-      - Key of the project used when ``project_name`` is omitted from a
+      - Key (or display name) of the project used when ``project_name`` is omitted from a
         tool call. If absent, the first project in ``projects`` wins.
 
 Config caching
@@ -149,7 +149,8 @@ The server clones each project to ``$OVERLEAF_TEMP_DIR/<project_id>``
 (default: ``./overleaf_cache``). Subsequent tool calls reuse the clone.
 
 - **Safe to delete** between server runs — the next tool call will
-  re-clone.
+  re-clone. Unpushed commits (``push=false``, or a push that failed) exist only
+  here, so call ``push_pending`` first.
 - **Never commit it to Git** — it's a full local mirror of the Overleaf
   project, including its credentials in the remote URL.
 - **Use an absolute path in production** — a relative ``./overleaf_cache``

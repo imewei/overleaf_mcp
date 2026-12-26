@@ -4,6 +4,35 @@ All notable changes to this project. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning
 follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **Several Claude sessions could corrupt each other's edits.** Each session
+  starts its own server on the same clone, and nothing kept them apart: with
+  four servers, 8 of 24 new files never reached Overleaf. They now take turns.
+- **An edit that failed could reach Overleaf later.** If saving failed, the
+  change stayed staged and went out with the next edit. All write tools now
+  restore the files.
+- **A killed server could block a project for good.** Half-finished clones,
+  leftover Git lock files (after 60 s) and uncommitted changes that block an
+  update are now cleared up. No work is deleted: a broken clone is renamed,
+  uncommitted changes go to `git stash`.
+- **A pull that timed out could change files later**, while another tool was
+  using them. Only the download can now time out.
+- A push that timed out raised an empty error. It now says that the change is
+  committed, may still arrive, and must not be repeated.
+- Cancelling a call no longer releases the project while files are being saved.
+- A project's display name works wherever its key does, including in
+  `defaultProject`.
+
+### Changed
+
+- Checking for changes skips the merge step when there are none: 67 ms → 52 ms
+  of local time, on top of the network.
+
+---
+
 ## [1.1.2] — 2026-12-25
 
 ### Added

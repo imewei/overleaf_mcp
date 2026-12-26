@@ -4,8 +4,8 @@ This module owns everything that touches Git or the event loop:
 
   * ``ensure_repo`` — clone/pull with a TTL-based freshness cache
   * ``_run_blocking`` — funnel Git subprocess work off the asyncio loop
-  * ``acquire_project`` — async context manager that serializes concurrent
-    tool calls on the same project via a per-project ``asyncio.Lock`` and
+  * ``project_lock`` — per-project reader-writer lock, across servers too
+  * ``acquire_project`` — async context manager that takes that lock and
     surfaces upstream failures as visible warnings on the tool response
   * ``ToolContext`` — the handle every tool branch uses to read the repo
     and attach warnings to its output
@@ -25,6 +25,9 @@ import logging
 import os
 import random
 import re
+import shutil
+import sys
+import tempfile
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
@@ -32,9 +35,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
-from git import GitCommandError, Repo
+from git import GitCommandError, InvalidGitRepositoryError, Repo
 
 from .config import ProjectConfig, TEMP_DIR
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -130,14 +138,6 @@ class _TransientPullError(Exception):
     so ``acquire_project`` can orchestrate the retry with an *async* sleep
     outside the writer lock, rather than letting a ``time.sleep`` inside
     the worker thread hold the exclusive lock against every concurrent tool.
-    """
-
-
-class _DivergedError(Exception):
-    """Internal signal: Overleaf and the clone both have new commits.
-
-    Raised instead of replaying on the spot, because a pull that times out keeps
-    running after the lock is released. See :func:`refresh_repo`.
     """
 
 
@@ -279,17 +279,56 @@ def _rwlock_for(project_id: str) -> _RWLock:
     return lock
 
 
-def _lock_for(project_id: str) -> _RWLock:
-    """Back-compat alias for ``_rwlock_for`` — returns the RW lock object.
+def _try_lock(fd: int, *, shared: bool) -> bool:
+    """Try to lock an open file against other processes. The OS frees it if we die."""
+    if sys.platform == "win32":
+        # shortcut: msvcrt has no shared locks, so reads there can overlap another
+        # server's write; use LockFileEx if that ever garbles a read.
+        if not shared:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return False
+    else:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except OSError as e:  # some network drives can't lock; work as a single server would
+            logger.warning("no lock against other servers: %s", e)
+    return True
 
-    Kept so external callers (notably ``sync_project`` in tools.py) that
-    previously did ``async with _lock_for(...):`` can migrate by switching
-    to ``async with _lock_for(...).exclusive():`` without changing the
-    import. The single entry point for tool branches is ``acquire_project``;
-    this helper is the escape hatch for the small number of call sites
-    that need lower-level control.
+
+@asynccontextmanager
+async def project_lock(project_id: str, *, shared: bool = False) -> AsyncIterator[None]:
+    """Lock a project's clone within this server, then against other servers.
+
+    Every Claude session starts its own server, and they all use the same clones.
     """
-    return _rwlock_for(project_id)
+    rwlock = _rwlock_for(project_id)
+    async with rwlock.shared() if shared else rwlock.exclusive():
+        # Beside the clone, which may not exist yet. Project IDs contain no dots.
+        path = get_repo_path(project_id).with_name(f"{project_id}.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            # One call can use the network three times: fetch, push, clone.
+            deadline = time.monotonic() + 3 * _git_timeout()
+            # Polled, because a blocking wait in a thread can't be cancelled.
+            while not _try_lock(fd, shared=shared):
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"Another overleaf-mcp server is still using project '{project_id}'. "
+                        "Nothing was changed; try again."
+                    )
+                await asyncio.sleep(0.02)
+            try:
+                yield
+            finally:
+                if sys.platform == "win32" and not shared:
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
 
 
 def _pull_ttl() -> float:
@@ -385,14 +424,25 @@ def validate_path(base_path: Path, target_path: str) -> Path:
     return resolved
 
 
+# Local Git steps hold their lock files for milliseconds.
+_DEAD_LOCK_SECONDS = 60.0
+
+
 def _open_repo(repo_path: Path) -> Repo:
     """Open a clone for refreshing. Callers must hold the exclusive lock.
 
-    A server killed during :func:`_replay_unpushed` leaves the rebase unfinished
-    and HEAD detached, which would make every later pull fail.
+    Clears what a killed server leaves behind: Git's lock files, which make every
+    later write fail, and an unfinished :func:`_replay_unpushed`, which leaves
+    HEAD detached and makes every later pull fail.
     """
     repo = Repo(repo_path)
-    if any((repo_path / ".git" / d).exists() for d in ("rebase-merge", "rebase-apply")):
+    git_dir = repo_path / ".git"
+    for lock in (*git_dir.glob("*.lock"), *(git_dir / "refs").rglob("*.lock")):
+        with suppress(FileNotFoundError):
+            if time.time() - lock.stat().st_mtime > _DEAD_LOCK_SECONDS:
+                logger.warning("removing leftover %s in %s", lock.name, repo_path.name)
+                lock.unlink()
+    if any((git_dir / d).exists() for d in ("rebase-merge", "rebase-apply")):
         logger.warning("aborting an interrupted replay in %s", repo_path.name)
         try:
             repo.git.rebase("--abort")
@@ -401,25 +451,91 @@ def _open_repo(repo_path: Path) -> Repo:
     return repo
 
 
-def _pull(repo: Repo) -> None:
-    """Fast-forward to Overleaf, or raise :class:`_DivergedError` if that can't be done."""
+def _clone(git_url: str, repo_path: Path) -> Repo:
+    """Clone into a temporary folder and rename it, so a half clone is never used."""
+    parent = repo_path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    prefix = f".{repo_path.name}-"
+    for leftover in parent.glob(f"{prefix}*"):
+        if time.time() - leftover.stat().st_mtime > 3600:  # its server was killed
+            shutil.rmtree(leftover, ignore_errors=True)
+    temporary = Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
     try:
-        # Explicit, so the user's pull.* settings can't start a merge here.
-        repo.remotes.origin.pull(ff_only=True)
+        repo = Repo.clone_from(git_url, temporary, **_shallow_clone_kwargs())
+        config_git_user(repo)
+        repo.close()  # Windows can't rename a folder with open files
+        try:
+            temporary.rename(repo_path)
+        except OSError:
+            if not repo_path.exists():  # else an earlier clone that timed out got there first
+                raise
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    return Repo(repo_path)
+
+
+def _at_upstream(repo: Repo) -> bool:
+    """Whether HEAD is the last fetched commit. Reads files only, starts no process."""
+    if repo.head.is_detached:
+        return False
+    upstream = repo.active_branch.tracking_branch()
+    if upstream is None:
+        return False
+    return repo.head.dereference_recursive(repo, "HEAD") == upstream.dereference_recursive(
+        repo, upstream.path
+    )
+
+
+def _integrate(project: ProjectConfig, repo: Repo, fetched_at: float) -> Repo:
+    """Move the clone to what the last fetch brought in."""
+    stashed = ""
+    if not _at_upstream(repo):
+        try:
+            repo.git.merge("--ff-only", "@{upstream}")
+        except GitCommandError as e:
+            stashed = _stash_leftovers(repo)
+            try:
+                if "Not possible to fast-forward" in str(e):
+                    _replay_unpushed(repo)
+                elif stashed:
+                    repo.git.merge("--ff-only", "@{upstream}")
+                else:
+                    raise
+            except GitCommandError as final:
+                raise StaleRepoWarning(_redact_url(str(final).strip()) + stashed) from final
+            except StaleRepoWarning as w:
+                raise StaleRepoWarning(f"{w}{stashed}") from w
+    _LAST_PULL[_pull_cache_key(project)] = fetched_at
+    if stashed:
+        raise StaleRepoWarning(f"the local copy was not clean. It now matches Overleaf{stashed}")
+    return repo
+
+
+def _stash_leftovers(repo: Repo) -> str:
+    """Move aside uncommitted changes that may block an update; return a note about them.
+
+    A server killed between writing and committing leaves them. No tool can
+    discard them, so the project would never refresh again.
+    """
+    if not repo.is_dirty(untracked_files=True):
+        return ""
+    try:
+        repo.git.stash("push", "--include-untracked", "--message", "overleaf-mcp leftovers")
     except GitCommandError as e:
-        if "Not possible to fast-forward" in str(e):
-            raise _DivergedError from e
-        raise
+        raise StaleRepoWarning(_redact_url(str(e).strip())) from e
+    return (
+        ". Uncommitted changes that blocked the update are NOT on Overleaf, but are kept in "
+        f"'git stash' in {repo.working_dir}"
+    )
 
 
-def _replay_unpushed(project: ProjectConfig) -> Repo:
-    """Put unpushed commits on top of what the last pull fetched.
+def _replay_unpushed(repo: Repo) -> None:
+    """Put unpushed commits on top of what the last fetch brought in.
 
     Commits stay unpushed after ``push=False`` or a failed push. Once Overleaf
     also moves on, a plain pull fails, and so does every pull and push after it.
     If the replay conflicts, the commits are kept on a branch instead.
     """
-    repo = Repo(get_repo_path(project.project_id))
     try:
         repo.git.rebase("--no-gpg-sign", "@{upstream}")  # signing could prompt and hang
     except GitCommandError as e:
@@ -436,8 +552,6 @@ def _replay_unpushed(project: ProjectConfig) -> Repo:
             f"now matches Overleaf; those commits are NOT on it, but are kept on local branch "
             f"'{branch}' (see get_diff from_ref='HEAD' to_ref='{branch}')"
         ) from None
-    _LAST_PULL[_pull_cache_key(project)] = time.monotonic()
-    return repo
 
 
 def ensure_repo(
@@ -445,6 +559,7 @@ def ensure_repo(
     *,
     force_pull: bool = False,
     _retry_sync: bool = True,
+    _fetch_only: bool = False,
 ) -> Repo:
     """Ensure the repository is cloned and acceptably fresh.
 
@@ -455,8 +570,8 @@ def ensure_repo(
     * Pull failures on an existing clone are raised as ``StaleRepoWarning``
       (permanent) or :class:`_TransientPullError` (one retry advised) —
       caller decides whether to serve stale data with a warning or abort.
-    * Unpushed commits plus new ones on Overleaf raise :class:`_DivergedError`,
-      which :func:`refresh_repo` handles.
+    * ``_fetch_only`` leaves HEAD and the files alone, so :func:`refresh_repo`
+      can move them once the part that may time out is over.
 
     The ``_retry_sync`` kwarg controls whether the one-shot transient retry
     runs inline (default, ``time.sleep`` in the same thread) or is deferred
@@ -476,7 +591,16 @@ def ensure_repo(
     git_url = _build_git_url(project)
     cache_key = _pull_cache_key(project)
 
-    if not repo_path.exists():
+    repo: Repo | None = None
+    if repo_path.exists():
+        try:
+            repo = _open_repo(repo_path)
+        except InvalidGitRepositoryError:
+            aside = repo_path.with_name(f"{repo_path.name}.broken-{time.time_ns()}")
+            logger.warning("clone %s is not a Git repository; moved to %s", repo_path, aside.name)
+            repo_path.rename(aside)
+
+    if repo is None:
         # Cold start — no way to avoid the network. Clone synchronously.
         clone_kwargs = _shallow_clone_kwargs()
         if clone_kwargs:
@@ -487,16 +611,10 @@ def ensure_repo(
             )
         else:
             logger.info("cloning project %s (cold start)", project.project_id)
-        repo_path.parent.mkdir(parents=True, exist_ok=True)
-        repo = Repo.clone_from(git_url, repo_path, **clone_kwargs)
-        # Stamp user.name + user.email once at clone time so write tools
-        # don't pay a redundant config-writer fsync on every commit. The
-        # function is idempotent — see config_git_user docstring.
-        config_git_user(repo)
+        repo = _clone(git_url, repo_path)
         _LAST_PULL[cache_key] = time.monotonic()
         return repo
 
-    repo = _open_repo(repo_path)
     # Belt-and-braces for clones predating this change: stamp on every open.
     # Idempotent fast path returns immediately if user.name is already set.
     config_git_user(repo)
@@ -524,8 +642,7 @@ def ensure_repo(
         age,
     )
     try:
-        _pull(repo)
-        _LAST_PULL[cache_key] = now
+        origin.fetch()
     except GitCommandError as e:
         raw_msg = str(e).strip()
         redacted_msg = _redact_url(raw_msg)
@@ -551,9 +668,7 @@ def ensure_repo(
             )
             time.sleep(delay)
             try:
-                _pull(repo)
-                _LAST_PULL[cache_key] = time.monotonic()
-                return repo
+                origin.fetch()
             except GitCommandError as retry_e:
                 retry_redacted = _redact_url(str(retry_e).strip())
                 logger.warning(
@@ -562,22 +677,43 @@ def ensure_repo(
                     retry_redacted,
                 )
                 raise StaleRepoWarning(retry_redacted) from retry_e
-        # Caller gets the local snapshot with a warning attached.
-        logger.warning("pull failed for %s: %s", project.project_id, redacted_msg)
-        raise StaleRepoWarning(redacted_msg) from e
-    return repo
+        else:
+            # Caller gets the local snapshot with a warning attached.
+            logger.warning("pull failed for %s: %s", project.project_id, redacted_msg)
+            raise StaleRepoWarning(redacted_msg) from e
+    return repo if _fetch_only else _integrate(project, repo, now)
 
 
 async def refresh_repo(project: ProjectConfig, *, force_pull: bool) -> Repo:
-    """Run :func:`ensure_repo`, then replay unpushed commits if it finds a divergence.
+    """Run :func:`ensure_repo` in two steps: fetch, then move the clone.
 
-    The replay is local and gets no timeout: a timed-out thread is abandoned, not
-    stopped, and would go on changing the clone after the lock is released.
+    Only the fetch may time out. A timed-out thread is abandoned, not stopped, and
+    would go on changing the clone after the lock is released.
     """
+    fetched_at = time.monotonic()
+    fetches = get_repo_path(project.project_id).exists() and (
+        force_pull or not _is_fresh(_pull_cache_key(project))
+    )
+    repo = await _run_blocking(
+        ensure_repo, project, force_pull=force_pull, _retry_sync=False, _fetch_only=True
+    )
+    return await run_local(_integrate, project, repo, fetched_at) if fetches else repo
+
+
+async def run_local(fn: Callable[..., _T], *args: Any) -> _T:
+    """Run a local Git step that changes the clone, always to the end.
+
+    It gets no timeout, and if the client cancels the call, the cancellation waits:
+    the caller's lock must not be released while the thread still works.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
     try:
-        return await _run_blocking(ensure_repo, project, force_pull=force_pull, _retry_sync=False)
-    except _DivergedError:
-        return await asyncio.to_thread(_replay_unpushed, project)
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        raise
 
 
 async def _run_blocking(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
@@ -788,7 +924,6 @@ async def acquire_project(
     Costs nothing when off (one env-var lookup per call). Format is
     documented in docs/API.md#observability as a stable interface.
     """
-    rwlock = _rwlock_for(project.project_id)
     timing_on = os.environ.get("OVERLEAF_TIMING") == "1"
     started = time.monotonic() if timing_on else 0.0
     stale = False
@@ -802,12 +937,12 @@ async def acquire_project(
             and _is_fresh(_pull_cache_key(project))
             and repo_path.exists()
         ):
-            async with rwlock.shared():
+            async with project_lock(project.project_id, shared=True):
                 yield ToolContext(repo=await _run_blocking(Repo, repo_path))
                 return
 
         # --- First refresh attempt under exclusive lock ---
-        async with rwlock.exclusive():
+        async with project_lock(project.project_id):
             repo, warnings, stale, transient_msg = await _refresh_once(
                 project, force_pull=force_pull
             )
@@ -835,7 +970,7 @@ async def acquire_project(
             )
             await asyncio.sleep(delay)
 
-            async with rwlock.exclusive():
+            async with project_lock(project.project_id):
                 repo, warnings, stale, transient2 = await _refresh_once(
                     project, force_pull=force_pull
                 )
@@ -857,7 +992,7 @@ async def acquire_project(
         # --- Read-mode body under shared lock ---
         # Type-narrowing; read-mode fallthrough always sets repo.
         assert repo is not None  # nosec B101
-        async with rwlock.shared():
+        async with project_lock(project.project_id, shared=True):
             yield ToolContext(repo=repo, warnings=warnings)
     finally:
         if timing_on:
