@@ -9,8 +9,9 @@ follows [SemVer](https://semver.org/).
 ### Fixed
 
 - **Several Claude sessions could corrupt each other's edits.** Each session
-  starts its own server on the same clone, and nothing kept them apart: with
-  four servers, 8 of 24 new files never reached Overleaf. They now take turns.
+  starts its own server on the same clone, and nothing kept them apart. In a
+  local test with four servers, 8 of 24 new files never reached the test
+  remote. They now take turns.
 - **An edit that failed could reach Overleaf later.** If saving failed, the
   change stayed staged and went out with the next edit. All write tools now
   restore the files.
