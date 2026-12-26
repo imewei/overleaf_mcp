@@ -99,8 +99,8 @@ Add to ``settings.json``:
 
 Use ``.vscode/settings.json`` for workspace-scoped config.
 
-MCPB bundle (Claude Desktop, no-toolchain install)
---------------------------------------------------
+MCPB bundle (Claude Desktop)
+----------------------------
 
 The repo ships an MCPB bundler (``mcpb/build-mcpb.sh``) that produces a
 single-file archive users can drag onto Claude Desktop:
@@ -110,21 +110,22 @@ single-file archive users can drag onto Claude Desktop:
     ./mcpb/build-mcpb.sh
     # → dist/overleaf-mcp-<version>.mcpb
 
-The bundle is zero-toolchain for the end user: no ``pip``, no ``uv``,
-no virtualenv. What's inside:
+Users don't need Python, ``pip`` or ``uv``: Claude Desktop installs
+Python and the dependencies itself on first use, which needs a network
+connection. What's inside:
 
 .. code-block:: text
 
     overleaf-mcp-<version>.mcpb
     ├── manifest.json           # identity + user_config schema
-    └── server/
-        ├── bootstrap.py        # prepends vendor/ to sys.path, calls main()
-        ├── vendor/             # runtime deps (pip install --target)
-        └── overleaf_mcp/       # source tree (copied, not symlinked)
+    ├── pyproject.toml          # dependencies
+    ├── uv.lock                 # their exact versions
+    ├── README.md               # needed to build the package
+    └── src/overleaf_mcp/       # source
 
 What's **not** in the bundle:
 
-- The Python interpreter (the host OS must provide it)
+- Python and the dependencies (Claude Desktop installs them)
 - The ``git`` binary (must still be on ``PATH``)
 - Dev / docs dependencies
 

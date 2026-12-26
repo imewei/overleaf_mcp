@@ -82,20 +82,19 @@ uv pip install -e .
 
 ### Install as an MCPB bundle (Claude Desktop)
 
-For a zero-toolchain install — users don't need to `pip install`, just
-drag one file onto Claude Desktop:
+One file to drag onto Claude Desktop, on macOS, Windows or Linux. Users don't
+need Python:
 
 ```bash
 # From a cloned repo, build the bundle
 ./mcpb/build-mcpb.sh
-# → dist/overleaf-mcp-1.1.0.mcpb
+# → dist/overleaf-mcp-<version>.mcpb
 
-# User: drag dist/overleaf-mcp-1.1.0.mcpb onto Claude Desktop
+# User: drag that file onto Claude Desktop
 ```
 
-The bundle embeds Python dependencies (`mcp`, `fastmcp`, `gitpython`,
-`pydantic`) but not the Python interpreter itself or `git` — both must
-still be on the user's PATH. See `manifest.json` for the install-time
+Claude Desktop installs Python and the dependencies itself on first use, so
+that needs a network connection. `git` must be on the user's PATH. See `manifest.json` for the install-time
 config fields (cache dir, Git token, etc.) that Claude Desktop surfaces
 as a native form. Claude Desktop stores the Git token in the OS keychain
 (the field is marked `sensitive: true` in the manifest).

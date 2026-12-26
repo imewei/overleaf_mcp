@@ -19,9 +19,9 @@ logger = logging.getLogger(__name__)
 
 # Config file path + local cache directory. Both are env-overridable so
 # users can run multiple server instances pointing at separate projects
-# without editing code.
-CONFIG_FILE = os.environ.get("OVERLEAF_CONFIG_FILE", "overleaf_config.json")
-TEMP_DIR = os.environ.get("OVERLEAF_TEMP_DIR", "./overleaf_cache")
+# without editing code. A blank field in Claude Desktop arrives as an empty string.
+CONFIG_FILE = os.environ.get("OVERLEAF_CONFIG_FILE") or "overleaf_config.json"
+TEMP_DIR = os.environ.get("OVERLEAF_TEMP_DIR") or "./overleaf_cache"
 
 
 class ProjectConfig(BaseModel):
